@@ -1,0 +1,366 @@
+workbuddy-proxy (1.0.15) stable; urgency=medium
+
+  * Images now reach the model. A message whose content array carries an
+    image part keeps the OpenAI parts shape instead of being flattened to a
+    string, so an image_url part reaches the upstream unchanged. A message
+    that carries text alone still goes as a string, exactly as before.
+    Upstream is OpenAI-compatible and reads image_url parts; a live probe
+    with a test image came back described correctly.
+  * An image part may come as {type:"image_url", image_url:{url}}, as a
+    bare data URL, or as an Anthropic-style {type:"image", source:{...}}
+    block; all are normalised to image_url {url}. Only http(s) URLs and
+    base64 data URLs are forwarded; an image part without a usable source is
+    dropped, not turned into a placeholder.
+  * A split user turn (text message, image message, text message) is merged
+    into one message with the parts in order, as before.
+  * The Anthropic /v1/messages surface converts image blocks (in a user
+    message or in a tool_result) into image_url parts too.
+  * test/harness-core.mjs and the new test/image-pass.mjs cover the image
+    contract; build-deb.sh --test runs thirteen suites.
+  * Version 1.0.15.
+
+ -- tscsam <tscsam@users.noreply.github.com> Mon, 21 Dec 2026 00:00:00 +0000
+
+workbuddy-proxy (1.0.14) stable; urgency=medium
+
+  * /compact works again. A real 3.4 MB compaction, sent as one request,
+    had never been answered: of 54 attempts, 50 never received a first byte.
+    The service reads a whole prompt before it writes, and reading 3-4 MB
+    took longer than the 300 s the harness gives a model request. Three
+    consecutive live runs of that compaction now finish in 105-128 s with a
+    complete summary.
+  * The request window is 5 minutes (WB_CHAIN_MAX_MS), the harness's own
+    request timeout, and every budget is drawn from it, so the proxy always
+    answers before the harness would cut.
+  * A large compaction is summarised in pieces (src/compact.js). The history
+    is cut into pieces of WB_COMPACT_CHUNK_BYTES (never through a message);
+    every piece is summarised on its own, with no tools and without spending
+    credits; and the partial summaries are merged in one short request. The
+    merged summary reaches the harness as an ordinary streamed answer.
+    WB_COMPACT_CHUNK=0 sends a compaction as one request. The harness's own
+    instruction is taken out of the history first: a piece that read it as
+    part of the conversation summarised it, and the summary ended with the
+    instruction quoted back.
+  * The read that waits on the service no longer stops. The stream a
+    response is read through asks for its next chunk only once a chunk has
+    been handed on, and a read used to carry exactly one upstream chunk. So
+    whenever the last chunk to arrive completed nothing - half a frame, a
+    keep-alive line, a frame without a delta - the reading stopped there:
+    nothing was waiting on the service, the silence deadline was never
+    armed, and the request hung until its whole budget was gone. On live
+    runs that held one piece of every compaction for 90-150 s. A read now
+    goes on until it has handed something on, so exactly one read is always
+    waiting on the service (recordUsage in src/proxy.js).
+  * Keep-alive lines and a bare role frame are not "the answer has begun":
+    the first frame has to carry something. Until then a piece is given up
+    after WB_COMPACT_PIECE_HANG_MS (default 60 s).
+  * A piece that hangs is asked again on ANOTHER account before anything
+    else, because on live runs that is what was wrong; only a piece that
+    hangs twice is cut in two, and its halves are asked at the same time.
+    The merge gets the same retry. An account the service has refused (403,
+    code 11140) is ordered behind every other account instead of returning
+    to the front every ten minutes, where each request waited for a second
+    refusal.
+  * Fixing that order broke "another account": the selection returns only the
+    first tier of accounts that has one, so with the first account left out
+    and the next one in a later tier, nothing was left and the request
+    failed with "no usable account". Accounts left out are now taken out
+    before the tiers are formed (orderedAccounts).
+  * Pieces are spread over the accounts, two per live account at a time
+    (WB_COMPACT_PER_ACCOUNT), where before all four of a wave landed on the
+    first account and the second sat idle. The first account is still
+    preferred - it takes its two before the next is used - and ordinary
+    requests are unchanged.
+  * A piece that has begun to answer is given up on after
+    WB_COMPACT_PIECE_IDLE_MS (default 60 s) of silence, measured by the
+    stream and, as a second line, from the outside (watchSilence), so the
+    deadline does not depend on the reader. A piece that spent its whole
+    output budget on reasoning (finish_reason "length", no text) is asked
+    again and never cut: the size of the piece is not what went wrong.
+  * Every piece gets its share of the window. A piece, its retry and its
+    halves share one budget and never run past the pieces' share of the
+    window, which the merge needs.
+  * A piece's summary is kept to WB_COMPACT_SUMMARY_CHARS (default 4000),
+    so the final merge reads about 40 KB. The merge gets the harness's own
+    output budget, and one attempt of it is given WB_COMPACT_MERGE_MS
+    (default 110 s) at least and up to WB_COMPACT_MERGE_MAX_MS (default
+    150 s) while the window still has room for a retry after it.
+  * Three things made the pieces fail at first, each fixed and tested: a
+    piece's output budget of 4096 tokens was spent entirely on reasoning, so
+    a piece now gets 24000; a piece that ran out of time left its upstream
+    request running and the whole compaction waiting forever, so the cancel
+    now reaches the body reader; and in "credit" mode every piece was first
+    sent to the paid half of its pair, answered "credits exhausted", and
+    only then served by the zero-credit twin.
+  * New mid-stream deadline WB_STREAM_IDLE_MS (default 120000): once the
+    answer has begun, that much silence ends the attempt with one error frame
+    and [DONE]. A stalled request that has delivered nothing to the caller is
+    opened again (WB_STALL_RETRIES, default 1). An upstream connection that is
+    closed in the middle of an answer is treated the same way, where it used
+    to reach the caller as a final "terminated" error.
+  * A compaction summary (requests marked x-zcode-query-source: compact) is
+    held back until it is whole, so half a summary is never written over the
+    harness's context; WB_COMPACT_BUFFER=0 turns it off. The Anthropic
+    Messages surface gets the same deadline, retry and hold.
+  * Progress lines ("compact: ...") in the service journal trace one
+    compaction: how it was cut, every piece with its first-byte time, every
+    retry with what the piece had received, and the merge.
+  * New test suites test/stream-idle.mjs (mid-stream silence, half a frame
+    before the silence, cut connections, the request window) and
+    test/compact-chunks.mjs with test/compact-piece-timeout.mjs (the cuts,
+    the piece requests, the free mode, the merge, a hung piece asked again on
+    another account, a piece that hangs everywhere, keep-alive lines, pieces
+    spread over the accounts, and the reading that never stops);
+    build-deb.sh --test now runs twelve suites.
+  * Version 1.0.14.
+
+ -- tscsam <tscsam@users.noreply.github.com> Sun, 20 Dec 2026 00:00:00 +0000
+
+workbuddy-proxy (1.0.13) stable; urgency=medium
+
+  * Compaction no longer drops the connection: a streamed request now gets
+    its SSE response headers immediately and a keep-alive comment every
+    WB_HEARTBEAT_MS while the upstream is still prefilling. A compaction-sized
+    prompt (several MB, thousands of messages) used to keep the upstream
+    silent for minutes before its first byte; the harness hit its own headers
+    timeout ("Headers Timeout Error") and reconnected, which looked like the
+    model being cut off during /compact or automatic compaction.
+  * The Anthropic streaming path sends the same early headers with an
+    Anthropic ping event while it waits.
+  * Keep-alives after the first byte are now an interval for the whole silent
+    period, not a one-shot timer for the first interval: a model that paused
+    for minutes after some output left the client with no bytes at all until
+    its own idle timeout closed the connection.
+  * New test suite test/early-headers.mjs (headers before upstream first byte,
+    keep-alive before the first frame, the stream still ends with the answer
+    and [DONE]); build-deb.sh --test now runs ten suites.
+  * Version 1.0.13.
+
+ -- tscsam <tscsam@users.noreply.github.com>  Sat, 19 Dec 2026 00:00:00 +0000
+
+workbuddy-proxy (1.0.12) stable; urgency=medium
+
+  * Three-state credit switch on the dashboard (Credit usage card on the
+    Overview page), stored as chargeMode in store.json and readable/writable
+    at GET /settings.json and POST /settings/charge-mode:
+      free    never spends credits: only zero-credit models are called; a paid
+              model is refused with HTTP 402 unless it has a zero-credit twin,
+              which is then used instead
+      prefer  zero-credit models first, credits only when no zero-credit model
+              can answer (default; previous behaviour)
+      credit  always spend the account's credits on the model the client named;
+              accounts with an empty known balance are tried last
+  * Each option carries a short plain-language description in the panel so the
+    choice needs no guessing.
+  * New test suite test/credit-mode.mjs (fallback chain per mode, canCharge,
+    account ordering, chatCompletion refusal and twin substitution, panel
+    rendering); build-deb.sh --test now runs nine suites.
+  * Version 1.0.12.
+
+ -- tscsam <tscsam@users.noreply.github.com>  Thu, 17 Dec 2026 00:00:00 +0000
+
+workbuddy-proxy (1.0.11) stable; urgency=medium
+
+  * Harness-agnostic core: the proxy decides from the endpoint and the request
+    fields only, never by guessing the client. POST /v1/messages now speaks the
+    Anthropic Messages API (streamed and whole) through a layered adapter
+    (src/anthropic.js): request conversion (system blocks, tool_use/tool_result,
+    images reduced, thinking history dropped, tool_choice mapping) and output
+    formatting with the full event sequence message_start, content_block_start,
+    thinking_delta / text_delta / input_json_delta, content_block_stop,
+    message_delta, message_stop, plus ping keep-alives.
+  * Input normalization: array content accepted on every role, developer role
+    mapped to system, consecutive same-role messages merged, unknown harness
+    parameters (store, metadata, parallel_tool_calls, reasoning_effort,
+    stream_options, …) dropped instead of refused, max_output_tokens mapped to
+    max_tokens, stream:false fully supported for title/compact/background work.
+  * Reasoning format switch: REASONING_FORMAT=field|tag (default field) and a
+    per-request ":think-tag" model suffix wrap the reasoning phase in one
+    <think>…</think> run for older harnesses without changing the default.
+  * Streaming: SSE heartbeat comments every 15 s (WB_HEARTBEAT_MS) while the
+    model is silent, anti-buffering headers on every stream, failover only
+    before the first byte reaches the client, 64 MB body limit unchanged.
+  * /health now reports version and uptime; CORS preflight and x-api-key +
+    Bearer both accepted on the Anthropic route.
+  * Panel redesigned light-first with four tabs (Overview, Accounts, Models,
+    Connect): KPI cards, Quick connect with Show/Copy and a live Test
+    connection button, numbered failover chips, unified Accounts table with
+    parsed error labels and credit bars, Models search/filters/raw JSON,
+    Connect snippets for ZCode, Claude Code, Cursor/Cline/Roo, OpenCode/Aider,
+    Open WebUI and cURL with a model selector that updates every snippet.
+    /capacity redirects to /models; /about stays and also opens as a modal
+    from the version chip; light/dark toggle in the header.
+  * Add test/harness-core.mjs (input normalization, Anthropic request/response
+    and streaming events, reasoning format, panel rendering and error parsing)
+    and run it from build-deb.sh --test.
+
+ -- tscsam <https://github.com/TSCSAM-DEV>  Wed, 16 Dec 2026 11:20:00 +0330
+
+workbuddy-proxy (1.0.10) stable; urgency=medium
+
+  * The SSE converter is now a state machine in src/sse.js: one block per
+    output kind (reasoning, text, tool call) on a constant index, one constant
+    id/model/created for the whole response, no empty placeholders, tool
+    arguments concatenated in order with a stable index per call id, <think>
+    tags split across chunk boundaries routed to reasoning_content, exactly one
+    finish_reason and one [DONE] at the end, and a standard error frame followed
+    by [DONE] when upstream fails mid-stream. A missing finish_reason or [DONE]
+    is synthesised when upstream closes early. Consecutive same-kind deltas are
+    merged over a 30 ms window (WB_STREAM_FLUSH_MS) and flushed at once on a
+    kind change, on finish, and on end.
+  * Client cancel now reaches the upstream call: the abort signal is passed
+    through runWithFallback, the per-account gate wait and the retry sleep, so a
+    cancelled request stops at once instead of holding an account slot. The
+    20-minute backstop now covers connect and headers only and is cleared when
+    the answer starts, so a long healthy stream is not cut. A 200 JSON body
+    from upstream is translated as an error instead of being parsed as SSE, and
+    collectStream raises an upstream error frame instead of returning a quietly
+    truncated answer.
+  * Add test/sse-stream.mjs (59 checks over block state, identity, tool JSON,
+    think tags, clean end, errors, abort, batching and byte-at-a-time framing)
+    and run it from build-deb.sh --test.
+
+ -- tscsam <https://github.com/TSCSAM-DEV>  Wed, 16 Dec 2026 09:15:00 +0330
+
+workbuddy-proxy (1.0.9) stable; urgency=medium
+
+  * Reasoning streamed to a client no longer becomes one reasoning block per
+    token. Upstream sends the full delta shape on every chunk: empty content
+    and refusal strings, null function_call/extra_fields, and an empty
+    tool_calls array. A standard OpenAI stream parser reads a non-null
+    tool_calls as the start of a tool call and closes the open reasoning block;
+    the next reasoning chunk then opens a new block, so one answer was stored
+    as thousands of reasoning rows with incrementing blockIndex (ZCode showed
+    9678 rows for a single turn). The proxy now drops the empty placeholders
+    and empty finish_reason strings while passing the stream through, keeping
+    the chunk id, usage, real content and real tool calls unchanged.
+  * Add test/reasoning-stream.mjs (unit shape checks, a client-parser
+    simulation, and an end-to-end stream through chatCompletion) and run it
+    from build-deb.sh --test.
+
+ -- tscsam <https://github.com/TSCSAM-DEV>  Wed, 16 Dec 2026 06:39:04 +0330
+
+workbuddy-proxy (1.0.8) stable; urgency=medium
+
+  * A project-sized prompt without max_tokens can make the service spend many
+    minutes before refusing the turn. Measured on one 4.3 MB prompt: it answers
+    in 8 s with max_tokens 1000, and was still silent after 600 s without one.
+    The error text ("100001 tokens > 100000 maximum") misleadingly reads like
+    a 100k context window even though the model advertises a 1M window. The exact
+    default output reservation remains unverified.
+  * Before sending, the proxy fits an estimated prompt plus the model-specific
+    output reservation inside that model's reported context window. It loads
+    the signed-in plan's /v3/config on the first chat with a bounded wait, so
+    actual model limits—not a global guess—drive the decision. Requests that
+    fit, and short chats, remain unchanged.
+  * As a safety net, an actual code 11115 refusal is retried once with the
+    8192-token output cap proven to accept prompts of 978502 and 562515 tokens.
+    Other 400s, including invalid parameters, are still returned unchanged.
+    Disable the reservation and retry with WB_AUTO_OUTPUT=0; choose the retry
+    cap with WB_RESCUE_MAX_TOKENS.
+  * The chain ceiling is now a hard deadline. It used to keep starting
+    five-second attempts after its budget was spent (the minimum was applied
+    to a negative remainder), so an eight-minute ceiling could hold a caller
+    for far longer. Once the deadline is spent, no further attempt starts.
+  * Model configuration is fetched before a chat when its cache is empty or
+    stale, so the first large turn can use the plan's own input/output limits.
+    The config lookup is bounded to 30 seconds and does not add an unbounded
+    wait to the chat.
+  * Add automated checks for the proactive reservation, the 11115 classifier,
+    the one-retry budget, unchanged normal requests, the existing fallback
+    contract, and the hard chain deadline.
+
+ -- tscsam <https://github.com/TSCSAM-DEV>  Wed, 09 Dec 2026 19:23:00 +0330
+
+workbuddy-proxy (1.0.7) stable; urgency=medium
+
+  * A heavy project no longer takes the account pool down. A request the
+    service refuses on its own terms — a prompt over the token limit (11115),
+    parameters it will not parse (11133), a body it considers too large — was
+    treated as an account failure: the proxy moved to the next account, failed
+    there too, and rested all four for a minute each. One oversized turn could
+    therefore leave every account resting and unable to serve anything, which
+    is why a one-line chat worked and a big project did not. Such an answer is
+    now recognised as being about the request, not the account: it is returned
+    to the caller at once and no account is touched.
+  * The first-byte deadline grows with the prompt instead of being a flat 25
+    seconds. Reading and prefilling a project-sized context legitimately takes
+    minutes, so the old number mistook slow reading for a dead socket. The
+    budget is 30 s plus one second per 4 KB of prompt, capped at 180 s
+    (WB_FIRST_BYTE_MS, WB_FIRST_BYTE_MAX_MS).
+  * A stall no longer rests the account it happened on. The request moves to
+    the next candidate with a fresh socket, but the account stays in service.
+  * The whole chain of models and accounts shares an 8-minute ceiling
+    (WB_CHAIN_MAX_MS), so a request that cannot be served fails in bounded
+    time instead of spending a full budget on every combination.
+  * The fallback contract now covers all of it: an oversized prompt stops the
+    chain without resting accounts, a quota 429 still falls through, and a
+    stall advances without a cooldown.
+
+workbuddy-proxy (1.0.6) stable; urgency=medium
+
+  * A moment of network loss no longer ends a request. fetch reports a
+    transport failure as a bare TypeError("fetch failed") with no HTTP status,
+    which the fallback test read as a permanent fault: the caller was answered
+    HTTP 500 while healthy accounts sat unused. This is the "returned a server
+    error" that appeared after a while of working.
+  * A single transport loss is retried once where it happened; a second one
+    moves to the next account. Every account down now answers 503, not 500, so
+    a client retries instead of giving up.
+  * A connection that opens but never answers is given up after 25 seconds
+    (WB_FIRST_BYTE_MS) and handed to the next account, instead of stalling for
+    as long as the tunnel keeps the socket open.
+  * A caller's cancel no longer puts a healthy account on a 60-second
+    cooldown, and no longer writes a fake error into its record. Three of the
+    four accounts had been rested this way.
+  * The object form of tool_choice is translated, and the fields upstream
+    accepts but ignores are dropped; carried over from the 1.0.5 work.
+
+workbuddy-proxy (1.0.5) stable; urgency=medium
+
+  * Accept the object form of tool_choice. WorkBuddy's parser types that field
+    as a string and answered code 11101 to an object, so a client forcing one
+    named tool failed. A named tool is now expressed by narrowing the declared
+    tools, which is the same request upstream understands.
+  * Drop the fields upstream accepts but ignores (n, logprobs, top_logprobs)
+    instead of letting a client believe it got them.
+
+workbuddy-proxy (1.0.4) stable; urgency=medium
+
+  * Never close an idle keep-alive connection. A fixed window only moved the
+    race: the server closed the socket, the client kept it in its pool, and the
+    next request written on it failed with EPIPE. TCP keepalive now detects a
+    peer that really disappeared instead of a timer guessing.
+
+workbuddy-proxy (1.0.3) stable; urgency=medium
+
+  * The control command reads key, accounts and capacity from the running
+    server on loopback, so it works without root even though the store belongs
+    to the service account.
+
+workbuddy-proxy (1.0.2) stable; urgency=medium
+
+  * Move the program files of an earlier install.sh build out of /opt, so only
+    one copy of the code remains on the machine.
+
+workbuddy-proxy (1.0.1) stable; urgency=medium
+
+  * Replace an older unit left in /etc/systemd/system, so an upgrade from the
+    install.sh build actually runs the new code.
+  * Adopt the signed-in accounts from an earlier installation, so an upgrade
+    does not ask anyone to sign in again.
+  * Launcher resolves a Node.js at every start.
+
+ -- tscsam <https://github.com/TSCSAM-DEV>  Thu, 04 Dec 2026 05:30:00 +0000
+
+workbuddy-proxy (1.0.0) stable; urgency=medium
+
+  * First public release.
+  * Browser sign-in, automatic token renewal, several accounts with
+    primary-first fallback.
+  * Per-account and per-model capacity ledger, stand-in model when a model
+    runs out, credit balance read from WorkBuddy's own meter.
+  * Panel with dashboard, accounts, capacity, models, setup and about pages.
+  * Installs a systemd service that starts at boot.
+
+ -- tscsam <https://github.com/TSCSAM-DEV>  Thu, 04 Dec 2026 05:00:00 +0000
