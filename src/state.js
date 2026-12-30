@@ -129,29 +129,29 @@ export function normalizeState(raw = {}) {
   return s;
 }
 
-export function purgeLegacySybilKeys(s) {
+// Browser-session Sybil rows from the previous build have no API key and can
+// no longer authenticate; drop them so the panel only shows usable key rows.
+export function purgeLegacySybilSessions(s) {
   if (!Array.isArray(s.accounts?.sybil)) return false;
   const before = s.accounts.sybil.length;
   s.accounts.sybil = s.accounts.sybil
-    // Legacy Sybil API-key rows carried a token without browser-session
-    // support. Browser-session rows have no token even while signed out or
-    // waiting for re-login, so they must be kept.
-    .filter((a) => a && (a.oauth || !a.token))
+    .filter((a) => a && typeof a.token === "string" && a.token.trim())
+    // Older builds copied Sybil's x-ratelimit-remaining (requests/minute)
+    // into quotaRemaining. Clear those bogus numbers so the panel shows a
+    // real token quota or a dash instead of 9.
     .map((a) => {
+      if (a.quotaRemaining == null) return a;
       const clean = { ...a };
-      delete clean.token;
-      delete clean.session;
+      delete clean.quotaRemaining;
       return clean;
     });
   if (s.stickyProviderId === "sybil" && s.stickyAccountId && !s.accounts.sybil.some((a) => a.id === s.stickyAccountId)) {
-    s.stickyProviderId = "";
     s.stickyAccountId = "";
   }
   if (s.stickyProviderId === "sybil" && !s.accounts.sybil.length) {
     s.stickyProviderId = "";
-    s.stickyAccountId = "";
   }
-  return before !== s.accounts.sybil.length || before > 0;
+  return before !== s.accounts.sybil.length || s.accounts.sybil.some((a) => !("quotaRemaining" in a));
 }
 
 export function loadState() {
@@ -161,16 +161,11 @@ export function loadState() {
   } catch {
     raw = {};
   }
-  // Old Sybil API keys are ignored and safely removed; Sybil uses a signed-in
-  // web session per account instead.
-  if (raw?.accounts?.sybil) {
-    purgeLegacySybilKeys(raw);
-  }
   const s = normalizeState(raw);
-  const migrated = purgeLegacySybilKeys(s);
+  const migrated = purgeLegacySybilSessions(s);
   if (raw.keys && typeof raw.keys === "object") {
     for (const [id, key] of Object.entries(raw.keys)) {
-      if (id === "sybil" || !PROVIDERS.some((p) => p.id === id)) continue;
+      if (!PROVIDERS.some((p) => p.id === id)) continue;
       if (key && (!s.accounts[id] || !s.accounts[id].length)) {
         s.accounts[id] = [blankAccount(null, "Primary", String(key))];
       }

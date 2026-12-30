@@ -89,19 +89,7 @@ const FA_DICT = {
   "state.restricted": "مسدودشده",
   "state.api-hold": "معلق در API",
   "state.needs-relogin": "نیاز به ورود دوباره",
-  "sybil.title": "حساب‌های سیبیل (نشست مرورگر)",
-  "sybil.add": "افزودن حساب سیبیل از مرورگر",
-  "sybil.import": "خواندن نشست از مرورگر",
-  "sybil.importManual": "ورود دستی کوکی نشست",
-  "sybil.importHint": "در مرورگر خود وارد sybil.com شوید. با زدن دکمهٔ زیر، FreeGate نشست را به‌طور خودکار از همان مرورگر می‌خواند و ذخیره می‌کند؛ نیازی به کلید API یا کار دستی نیست.",
-  "sybil.cookieHint": "اگر خواندن خودکار مرورگر ممکن نشد، مقدار کوکی نشست را از مرورگر کپی و اینجا وارد کنید. این مقدار فقط روی همین دستگاه ذخیره می‌شود.",
-  "sybil.cookieLabel": "کوکی نشست",
-  "sybil.session": "نشست",
-  "sybil.signedIn": "وصل",
-  "sybil.relogin": "ورود دوباره از مرورگر",
-  "sybil.signOut": "خروج",
-  "sybil.imported": "نشست سیبیل وارد شد",
-  "sybil.importFailed": "خواندن نشست سیبیل ناموفق بود",
+  "sybil.keyHint": "وارد سیبیل شوید، از بخش API keys یک کلید بسازید و اینجا وارد کنید. کلید فقط روی همین دستگاه ذخیره می‌شود.",
   "state.cooldown": "کول‌داون",
   "state.disabled": "غیرفعال",
   "state.error": "خطا",
@@ -225,11 +213,7 @@ const FA_DICT = {
   "oauth.signInFailed": "ورود ورک‌بادی ناموفق بود",
   "endpoint.tokenRegenerated": "کلید محلی دوباره ساخته شد",
   "api.keySaved": "کلید API محلی ذخیره شد",
-  "api.keyRequired": "کلید API الزامی است",
-  "sybil.waitingBrowser": "در حال انتظار برای ورود در تب مرورگر...",
-  "sybil.loginCancelled": "ورود لغو شد",
-  "sybil.loginTimeout": "زمان ورود به پایان رسید",
-  "sybil.duplicate": "این حساب سیبیل قبلاً اضافه شده است",
+  "api.keyRequired": "کلید API الزامی است"
 };
 
 const EN_DICT = {
@@ -320,19 +304,7 @@ const EN_DICT = {
   "state.restricted": "Restricted",
   "state.api-hold": "API hold",
   "state.needs-relogin": "Needs re-login",
-  "sybil.title": "Sybil accounts (browser session)",
-  "sybil.add": "Add Sybil account from browser",
-  "sybil.import": "Read session from browser",
-  "sybil.importManual": "Manual session cookie",
-  "sybil.importHint": "Sign in to sybil.com in your browser. Clicking the button below makes FreeGate read and store that session automatically from the same browser; no API key or manual work is needed.",
-  "sybil.cookieHint": "If automatic browser reading is unavailable, copy the session cookie value from your browser and paste it here. This value is stored only on this device.",
-  "sybil.cookieLabel": "Session cookie",
-  "sybil.session": "Session",
-  "sybil.signedIn": "Connected",
-  "sybil.relogin": "Reconnect from browser",
-  "sybil.signOut": "Sign out",
-  "sybil.imported": "Sybil session imported",
-  "sybil.importFailed": "Failed to read Sybil session",
+  "sybil.keyHint": "Sign in at sybil.com, create an API key under API keys, then paste it here. The key is stored only on this device.",
   "state.cooldown": "Cooldown",
   "state.disabled": "Disabled",
   "state.error": "Error",
@@ -454,11 +426,7 @@ const EN_DICT = {
   "oauth.signInFailed": "WorkBuddy sign-in failed",
   "endpoint.tokenRegenerated": "Token regenerated",
   "api.keySaved": "API key saved locally",
-  "api.keyRequired": "API key is required",
-  "sybil.waitingBrowser": "Waiting for sign-in in the browser tab...",
-  "sybil.loginCancelled": "Sign-in was cancelled",
-  "sybil.loginTimeout": "Sign-in timed out",
-  "sybil.duplicate": "This Sybil account is already added"
+  "api.keyRequired": "API key is required"
 };
 
 let currentLang = "en";

@@ -36,8 +36,16 @@ export class PaceGate {
     return `${providerId}::${accountId}`;
   }
 
-  async acquire(provider, accountId, signal) {
+  // Diagnostic/test probes need only the concurrency guard, not the live RPM
+  // window: a manual test is a single request and must not be blocked by the
+  // pacing stamps of normal traffic (or starve the account's RPM budget).
+  async acquireConcurrent(provider, accountId, signal, timeoutMs = 15000) {
+    return this.acquire({ ...provider, ratePerMinute: 0 }, accountId, signal, timeoutMs);
+  }
+
+  async acquire(provider, accountId, signal, timeoutMs = 45000) {
     const key = this.key(provider.id, accountId);
+    const deadline = Date.now() + timeoutMs;
     const maxConcurrent = Number(provider.maxConcurrent) || 0;
     if (maxConcurrent > 0) {
       for (;;) {
@@ -48,11 +56,17 @@ export class PaceGate {
         }
         const running = this.active.get(key) || 0;
         if (running < maxConcurrent) break;
+        if (Date.now() > deadline) {
+          const e = new Error("Timed out waiting for a free request slot");
+          e.status = 429;
+          e.stage = "pace_gate";
+          throw e;
+        }
         await sleep(50, signal);
       }
       this.active.set(key, (this.active.get(key) || 0) + 1);
       try {
-        await this.acquireWindow(provider, key, signal);
+        await this.acquireWindow(provider, key, signal, deadline);
       } catch (err) {
         this.releaseConcurrent(key);
         throw err;
@@ -69,7 +83,7 @@ export class PaceGate {
     else this.active.delete(key);
   }
 
-  async acquireWindow(provider, key, signal) {
+  async acquireWindow(provider, key, signal, deadline = 0) {
     const rpm = Number(provider.ratePerMinute) || 0;
     if (!rpm) return;
     const gapMs = Math.ceil(60000 / rpm) + 60;
@@ -78,6 +92,12 @@ export class PaceGate {
       if (signal?.aborted) {
         const e = new Error("request cancelled");
         e.name = "AbortError";
+        throw e;
+      }
+      if (deadline && Date.now() > deadline) {
+        const e = new Error("Timed out waiting for a free request slot");
+        e.status = 429;
+        e.stage = "pace_gate";
         throw e;
       }
       const now = Date.now();
@@ -93,6 +113,15 @@ export class PaceGate {
       if (last && since < gapMs) {
         await sleep(gapMs - since, signal);
         continue;
+      }
+      // Never wait longer than the RPM reset window for a single slot; a
+      // stale stamp should expire rather than stall the entire test lane.
+      const wait = Math.max(50, windowMs - (now - stamps[0]) + 20);
+      if (deadline && now + wait > deadline) {
+        const e = new Error("Timed out waiting for a free request slot");
+        e.status = 429;
+        e.stage = "pace_gate";
+        throw e;
       }
       stamps.push(Date.now());
       return;
@@ -132,7 +161,7 @@ export function cooldownMsFor(err, provider, headers = null) {
 
 export function describeAccount(account, provider) {
   const cool = isCooling(account);
-  const hasCredential = provider?.auth === "browser-session" ? Boolean(account.oauth) : Boolean(account.token);
+  const hasCredential = Boolean(account.token);
   let state = "active";
   if (account.enabled === false) state = "disabled";
   else if (account.needsRelogin) state = "needs-relogin";
@@ -182,8 +211,11 @@ export async function testAccount(provider, account, requestFn) {
     // ReadableStream body as the payload.
     if (res && typeof res.json === "function" && typeof res.status === "number") {
       const raw = res;
-      const h = raw.headers?.get?.("x-ratelimit-remaining") ?? raw.headers?.get?.("x-quota-remaining");
-      if (h !== null && h !== undefined && Number.isFinite(Number(h))) quotaRemaining = Number(h);
+      // Sybil's x-ratelimit-remaining is requests per minute, not tokens.
+      if (provider.id !== "sybil") {
+        const h = raw.headers?.get?.("x-ratelimit-remaining") ?? raw.headers?.get?.("x-quota-remaining");
+        if (h !== null && h !== undefined && Number.isFinite(Number(h))) quotaRemaining = Number(h);
+      }
       if (!raw.ok) {
         const text = await raw.text().catch(() => "");
         const err = new Error(text.slice(0, 400) || `${provider.label} HTTP ${raw.status}`);
@@ -226,6 +258,10 @@ export async function testAccount(provider, account, requestFn) {
       ok: false,
       ms: Date.now() - started,
       status: Number(err?.status) || 0,
+      code: err?.code ?? "",
+      reason: err?.reason ?? "",
+      metadata: err?.metadata ?? null,
+      headers: err?.headers ?? null,
       stage: err?.stage || "sending real request",
       detail: String(err?.message || err).slice(0, 400),
       limited: isRateLimited(Number(err?.status) || 0, String(err?.message || "")),

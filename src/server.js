@@ -1,6 +1,4 @@
 import { createServer } from "node:http";
-import { randomBytes } from "node:crypto";
-import { dataDir, VERSION } from "./state.js";
 import { createApiKeyAdapter, createWorkbuddyAdapter, sendApiKeyRequest } from "./adapters.js";
 import { PaceGate, describeAccount, getAccounts, isCooling, testAccount } from "./accounts.js";
 import { createLogger } from "./logger.js";
@@ -8,13 +6,11 @@ import { FIXED_MODEL, PROVIDERS, PROVIDER_BY_ID, sharedLimits } from "./provider
 import { createUsageTracker, usageSnapshot } from "./usage.js";
 import { createRouter } from "./router.js";
 import { rebindServer } from "./server-port.js";
-import { newAccountId, saveState } from "./state.js";
+import { dataDir, newAccountId, saveState, VERSION } from "./state.js";
 import { checkUpdate, pickAsset } from "./update.js";
 import { enableAutostart, disableAutostart } from "./autostart.js";
 import { CORS, isRateLimited, jsonError, safeEqual } from "./utils.js";
 import { inputTokensOf, recordSybilInputTokens } from "./sybil.js";
-import { createSybilSessionBridge, clearSybilSession, getSybilSession, storeSybilSession, importSybilCookie, maskEmail, removeLegacySybilOAuth } from "./sybil-session.js";
-import { readSybilCookiesFromBrowsers, extractCookieFromInput } from "./sybil-browser-session.js";
 import { applyErrorToAccount, classifyError, clearAccountError, reasonLabel } from "./errors.js";
 import { createKeyedQueue } from "./serial.js";
 
@@ -31,13 +27,12 @@ export function accountTestModelChain(providerId, chain, mode = "free") {
 }
 
 export function createAccountRecord(provider, payload = {}, existing = []) {
-  const oauthProvider = provider?.uiManager === "oauth-token-multi-account";
   const token = String(payload.token || "").trim();
-  if (!oauthProvider && !token) throw new Error("API key is empty");
+  if (!token) throw new Error("API key is empty");
   return {
     id: newAccountId(),
-    label: String(payload.label || "").trim() || (oauthProvider ? `Sybil account ${existing.length + 1}` : `Account ${existing.length + 1}`),
-    ...(oauthProvider ? { oauth: false, needsRelogin: false } : { token }),
+    label: String(payload.label || "").trim() || `Account ${existing.length + 1}`,
+    token,
     enabled: true,
     createdAt: Date.now(),
     lastError: "",
@@ -78,389 +73,12 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
   const adapters = new Map();
   const workbuddy = await createWorkbuddyAdapter({ getState, saveState: save, log });
   adapters.set("workbuddy", workbuddy);
-  removeLegacySybilOAuth();
-  // Accounts carried over from the old CLI-OAuth build have no browser session
-  // cookie yet; prompt for the browser session instead of serving with a
-  // stale hub API key.
-  {
-    const s0 = getState();
-    let migrated = false;
-    for (const acc of s0.accounts?.sybil || []) {
-      if (acc.oauth && !getSybilSession(acc.id)?.cookie) {
-        acc.oauth = false;
-        acc.needsRelogin = true;
-        acc.errorReason = "Needs re-login";
-        delete acc.sybilKeyPrefix;
-        migrated = true;
-      }
-    }
-    if (migrated) save(getState());
-  }
-  const sybilBridge = createSybilSessionBridge();
-
-  // --- Sybil account identity, duplicate checks and session attachment ---
-
-  function sybilIdentityOf(account) {
-    const sess = getSybilSession(account.id);
-    return {
-      sybilAccountId: String(account.sybilAccountId || sess?.sybilAccountId || ""),
-      email: String(sess?.email || "").toLowerCase(),
-    };
-  }
-
-  function currentSybilAccount(accountId) {
-    return (getState().accounts?.sybil || []).find((a) => a.id === String(accountId || "")) || null;
-  }
-
-  function findSybilDuplicate(imported, excludeAccountId = "") {
-    const list = getState().accounts?.sybil || [];
-    for (const other of list) {
-      if (excludeAccountId && other.id === String(excludeAccountId)) continue;
-      const ident = sybilIdentityOf(other);
-      if (imported.sybilAccountId && ident.sybilAccountId && String(imported.sybilAccountId) === ident.sybilAccountId) return other;
-      if (imported.email && ident.email && String(imported.email).toLowerCase() === ident.email) return other;
-    }
-    return null;
-  }
-
-  function attachSybilSession(account, imported, browser) {
-    // The account may have been removed while the browser cookie was being
-    // validated over the network. Never revive a removed row or leave an
-    // orphan session behind for it.
-    const current = currentSybilAccount(account?.id);
-    if (!current) throw new Error("Account not found");
-    storeSybilSession(current.id, imported);
-    current.oauth = true;
-    current.needsRelogin = false;
-    current.autoSession = true;
-    current.sybilAccountId = String(imported.sybilAccountId || "");
-    current.sessionBrowser = browser || "";
-    current.sessionEmail = maskEmail(imported.email);
-    if (imported.label) current.label = imported.label;
-    const preserveQuota = current.errorKind === "rate_limited";
-    if (!preserveQuota) clearAccountError(current);
-    else {
-      if (current.errorKind === "needs_relogin" || current.errorKind === "auth_error") {
-        current.errorKind = "";
-        current.errorReason = "";
-        current.lastError = "";
-      }
-      current.lastStatus = "ok";
-      current.needsRelogin = false;
-    }
-    save(getState());
-    sybilBridge.invalidate(current.id);
-    return current;
-  }
-
-  // Remove empty placeholder accounts created by older builds and merge exact
-  // duplicate rows that point to the same Sybil account.
-  function cleanupSybilAccountsOnStart() {
-    const state = getState();
-    const list = state.accounts?.sybil || [];
-    const seen = new Map();
-    const keep = [];
-    let changed = false;
-    for (const acc of list) {
-      const sess = getSybilSession(acc.id);
-      if (sess?.sybilAccountId && !acc.sybilAccountId) { acc.sybilAccountId = String(sess.sybilAccountId); changed = true; }
-      if (sess?.email && !acc.sessionEmail) { acc.sessionEmail = maskEmail(sess.email); changed = true; }
-      if (!acc.oauth && !sess?.cookie && /^Sybil account \d+$/.test(String(acc.label || "").trim())) {
-        changed = true;
-        log.info(`Removed empty Sybil placeholder ${acc.label}`);
-        continue;
-      }
-      const ident = sybilIdentityOf(acc);
-      const key = ident.sybilAccountId ? "id:" + ident.sybilAccountId : ident.email ? "email:" + ident.email : "";
-      if (key) {
-        if (seen.has(key)) {
-          changed = true;
-          log.warn(`Removed duplicate Sybil account ${acc.label || acc.id}`);
-          continue;
-        }
-        seen.set(key, acc.id);
-      }
-      keep.push(acc);
-    }
-    if (changed) {
-      state.accounts.sybil = keep;
-      const ids = new Set(keep.map((a) => a.id));
-      if (state.stickyAccountId && !ids.has(state.stickyAccountId) && state.stickyProviderId === "sybil") state.stickyAccountId = "";
-      save(state);
-    }
-  }
-
-  cleanupSybilAccountsOnStart();
-
-  // Reads the signed-in Sybil web session from the local browser profiles and
-  // attaches it to one existing account. Used automatically when restoring an
-  // account and when a request reports that the web session ended.
-  async function importSybilFromBrowserFor(account) {
-    const accountId = String(account?.id || "");
-    const initial = currentSybilAccount(accountId);
-    if (!initial) return { ok: false, error: "Account not found" };
-    const scan = readSybilCookiesFromBrowsers();
-    if (!scan.cookies.length) {
-      return {
-        ok: false,
-        error: scan.keyError || "No signed-in Sybil session was found in Chrome, Chromium, Brave, Edge or Firefox. Sign in at sybil.com in your browser, then try again.",
-      };
-    }
-    const known = getSybilSession(initial.id);
-    const knownEmail = String(known?.email || "").toLowerCase();
-    const knownId = String(initial.sybilAccountId || known?.sybilAccountId || "");
-    let lastError = "";
-    let duplicate = null;
-    for (const candidate of scan.cookies) {
-      let imported;
-      try {
-        imported = await importSybilCookie(candidate.value);
-      } catch (err) {
-        lastError = err?.message || String(err);
-        continue;
-      }
-      const current = currentSybilAccount(accountId);
-      if (!current) return { ok: false, error: "Account not found" };
-      const dup = findSybilDuplicate(imported, current.id);
-      if (dup) { duplicate = dup; continue; }
-      // An existing account must keep its own identity; a session for another
-      // account belongs in a different row or a new account.
-      if (knownId && imported.sybilAccountId && String(imported.sybilAccountId) !== knownId) continue;
-      if (knownEmail && imported.email && String(imported.email).toLowerCase() !== knownEmail) continue;
-      const updated = attachSybilSession(current, imported, candidate.browser || "");
-      return { ok: true, label: updated.label || imported.label || "", browser: candidate.browser || "", email: maskEmail(imported.email) };
-    }
-    if (duplicate) {
-      return { ok: false, duplicate: true, error: `This Sybil account is already added as ${duplicate.label || "another account"}` };
-    }
-    return { ok: false, error: lastError || "The browser session found for sybil.com is expired. Sign in at sybil.com again, then retry." };
-  }
-
-  // Browser sign-in waiters: when a Sybil account is not signed in in the
-  // browser, FreeGate opens a local waiting tab that launches sybil.com and
-  // watches the tab. The cookie is imported automatically after login, and the
-  // wait is cancelled if the user closes the Sybil tab or the waiting tab.
-  const sybilLoginWaits = new Map();
-
-  function cleanupSybilWait(wait) {
-    if (wait?.timer) clearInterval(wait.timer);
-    if (wait) wait.timer = null;
-  }
-
-  function finishSybilWait(wait, status, extra = {}) {
-    if (!wait || wait.status !== "waiting") return;
-    wait.status = status;
-    wait.finishedAt = Date.now();
-    Object.assign(wait, extra);
-    cleanupSybilWait(wait);
-    const timer = setTimeout(() => sybilLoginWaits.delete(wait.id), 60000);
-    timer.unref?.();
-  }
-
-  async function completeSybilWaitFromBrowser(wait, reasonTag = "login_wait_import") {
-    if (!wait || wait.status !== "waiting") return false;
-    const scan = readSybilCookiesFromBrowsers();
-    const fresh = scan.cookies.filter((c) => !wait.baseline.has(c.value) && !wait.tried.has(c.value));
-    if (!fresh.length) return false;
-    if (wait.accountId && !currentSybilAccount(wait.accountId)) {
-      finishSybilWait(wait, "cancelled", { reason: "account_removed" });
-      return true;
-    }
-    for (const candidate of fresh) {
-      wait.tried.add(candidate.value);
-      let imported;
-      try {
-        imported = await importSybilCookie(candidate.value);
-      } catch {
-        continue;
-      }
-      // The user may have closed the waiting tab or cancelled while the
-      // cookie was being validated. Never attach an account after cancellation.
-      if (wait.status !== "waiting") return false;
-      // Re-read state after the network validation: an account could have
-      // been removed or another login could have added the same identity in
-      // the meantime.
-      let acc = wait.accountId ? currentSybilAccount(wait.accountId) : null;
-      if (wait.accountId && !acc) {
-        finishSybilWait(wait, "cancelled", { reason: "account_removed" });
-        return true;
-      }
-      const dup = findSybilDuplicate(imported, acc?.id || "");
-      if (dup) {
-        finishSybilWait(wait, "cancelled", { reason: "already_added", label: dup.label || "", accountId: acc?.id || "" });
-        log.info(`Sybil sign-in stopped because the account is already added as ${dup.label || dup.id}`);
-        return true;
-      }
-      if (!acc) {
-        const list = getState().accounts?.sybil || (getState().accounts.sybil = []);
-        acc = createAccountRecord(PROVIDER_BY_ID.get("sybil"), {}, list);
-        list.push(acc);
-        wait.accountId = acc.id;
-        log.info(`Account added for Sybil`);
-      }
-      attachSybilSession(acc, imported, candidate.browser || "");
-      finishSybilWait(wait, "done", {
-        accountId: acc.id,
-        label: acc.label || imported.label || "",
-        browser: candidate.browser || "",
-        email: maskEmail(imported.email),
-      });
-      log.info(`Sybil session imported from ${candidate.browser || "browser"} as ${maskEmail(imported.email) || "account"}`, {
-        type: "recover", providerId: "sybil", provider: "Sybil",
-        accountId: acc.id, account: acc.label || "", reason: reasonTag,
-      });
-      await refreshProviders();
-      return true;
-    }
-    return false;
-  }
-
-  async function pollSybilLoginWait(wait) {
-    if (!wait || wait.status !== "waiting" || wait.pollBusy) return;
-    const now = Date.now();
-    if (now > wait.expiresAt) {
-      finishSybilWait(wait, "cancelled", { reason: "timeout" });
-      return;
-    }
-    if (!wait.pageSeen && now - wait.createdAt > 20000) {
-      finishSybilWait(wait, "cancelled", { reason: "login_tab_not_opened" });
-      return;
-    }
-    if (wait.pageSeen && now - wait.lastPageSeenAt > 8000) {
-      finishSybilWait(wait, "cancelled", { reason: "login_tab_closed" });
-      return;
-    }
-    wait.pollBusy = true;
-    try {
-      await completeSybilWaitFromBrowser(wait, "login_wait_import");
-    } finally {
-      wait.pollBusy = false;
-    }
-  }
-
-  function startSybilLoginWait(account) {
-    const id = "syb_" + randomBytes(12).toString("hex");
-    const baseline = new Set(readSybilCookiesFromBrowsers().cookies.map((c) => c.value));
-    const wait = {
-      id,
-      accountId: account?.id || "",
-      url: "",
-      status: "waiting",
-      createdAt: Date.now(),
-      expiresAt: Date.now() + 5 * 60 * 1000,
-      lastPageSeenAt: 0,
-      pageSeen: false,
-      baseline,
-      tried: new Set(),
-      pollBusy: false,
-      timer: null,
-    };
-    wait.timer = setInterval(() => { pollSybilLoginWait(wait).catch(() => {}); }, 1000);
-    wait.timer.unref?.();
-    sybilLoginWaits.set(id, wait);
-    return wait;
-  }
-
-  async function cancelSybilLoginWait(wait, reason) {
-    if (!wait) return { status: "expired", reason: "" };
-    if (wait.status !== "waiting") {
-      return { status: wait.status, reason: wait.reason || "", label: wait.label || "", accountId: wait.accountId || "" };
-    }
-    // The user may have completed sign-in and closed the tab immediately
-    // before a poll ran: try one final browser import before cancelling.
-    const completed = await completeSybilWaitFromBrowser(wait, "login_wait_final_import");
-    if (completed) {
-      return { status: wait.status, reason: wait.reason || "", label: wait.label || "", accountId: wait.accountId || "", browser: wait.browser || "" };
-    }
-    finishSybilWait(wait, "cancelled", { reason: reason || "cancelled" });
-    log.info(`Sybil sign-in wait stopped (${reason || "cancelled"})`);
-    return { status: "cancelled", reason: reason || "cancelled", accountId: wait.accountId || "" };
-  }
 
   for (const p of PROVIDERS) {
     if (p.uiManager === "api-key-multi-account") {
       adapters.set(p.id, createApiKeyAdapter(p, { getState, saveState: save, paceGate }));
     }
   }
-  async function callSybilAccount(account, body, opts) {
-    try {
-      return await sybilBridge.call(account, body, opts);
-    } catch (err) {
-      const probe = classifyError(err, { provider: PROVIDER_BY_ID.get("sybil") });
-      if (probe.kind !== "needs_relogin") throw err;
-      // The browser session may still be valid (or the user signed in again).
-      // Re-read it and retry once without asking.
-      const healed = await importSybilFromBrowserFor(account);
-      if (!healed.ok) throw err;
-      log.info(`Sybil session refreshed from ${healed.browser || "browser"} for ${account.label}`, {
-        type: "recover", providerId: "sybil", provider: "Sybil",
-        accountId: account.id, account: account.label || "", reason: "browser_session_refresh",
-      });
-      return await sybilBridge.call(account, body, opts);
-    }
-  }
-
-  adapters.set("sybil", {
-    id: "sybil",
-    async status() {
-      const list = getState().accounts?.sybil || [];
-      const active = list.filter((a) => a.enabled !== false && a.oauth && !a.needsRelogin && !Number(a.cooldownUntil || 0));
-      return {
-        ready: active.length > 0,
-        auth: list.some((a) => a.oauth),
-        accountCount: list.length,
-        activeCount: active.length,
-        note: !list.length ? "Import your signed-in browser session to add a Sybil account" : !active.length ? "All Sybil accounts are cooling, disabled or need re-login" : "",
-      };
-    },
-    async call(body, { stream, signal, onUsage, accountId }) {
-      const list = getState().accounts?.sybil || [];
-      const account = accountId
-        ? list.find((a) => a.id === accountId && a.enabled !== false && a.oauth)
-        : list.find((a) => a.enabled !== false && a.oauth && !a.needsRelogin && !isCooling(a));
-      if (!account) {
-        const err = new Error("No enabled Sybil account with a valid session");
-        err.status = 401;
-        throw err;
-      }
-      const releaseConcurrent = await paceGate.acquire(PROVIDER_BY_ID.get("sybil"), account.id, signal);
-      let released = false;
-      const release = () => {
-        if (released) return;
-        released = true;
-        releaseConcurrent();
-      };
-      try {
-        account.requests = (account.requests || 0) + 1;
-        account.lastUsedAt = Date.now();
-        saveState(getState());
-        const result = await callSybilAccount(account, body, { stream, signal, onUsage });
-        if (!stream && result.body?.usage) recordSybilInputTokens(account, inputTokensOf(result.body.usage));
-        account.lastError = "";
-        account.lastStatus = "ok";
-        saveState(getState());
-        if (stream) {
-          const pipe = result.pipe;
-          return { ...result, pipe: async (res) => { try { return await pipe(res); } finally { release(); } } };
-        }
-        release();
-        return result;
-      } catch (err) {
-        release();
-        const result = classifyError(err, { provider: PROVIDER_BY_ID.get("sybil") });
-        applyErrorToAccount(account, result);
-        log.warn(`Sybil / ${account.label}: ${reasonLabel(result)}`, {
-          type: "account_state", providerId: "sybil", provider: "Sybil",
-          accountId: account.id, account: account.label || "", errorKind: result.kind,
-          reason: reasonLabel(result), status: result.status,
-          unlockAt: result.unlockAt ? new Date(result.unlockAt).toISOString() : "",
-          message: result.message.slice(0, 300),
-        });
-        saveState(getState());
-        throw err;
-      }
-    },
-  });
 
   const router = createRouter({ adapters, getState, saveState: save, paceGate, log, emit, usage });
   // Account tests for the same provider run strictly one after another. A
@@ -480,7 +98,20 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
     testInFlight.set(key, run);
     const clear = () => { if (testInFlight.get(key) === run) testInFlight.delete(key); };
     run.then(clear, clear);
-    return run;
+    // Never leave a panel action hanging forever if the provider test lane or
+    // an upstream request stalls: the UI gets an explicit error and can retry.
+    return Promise.race([
+      run,
+      new Promise((_, reject) => {
+        const timer = setTimeout(() => {
+          const e = new Error("Account test timed out; please retry");
+          e.status = 504;
+          reject(e);
+        }, 60000);
+        timer.unref?.();
+        run.then(() => clearTimeout(timer), () => clearTimeout(timer));
+      }),
+    ]);
   }
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
@@ -550,27 +181,6 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
   }
   log.info(`Local server listening on port ${server.address()?.port || port}`);
 
-  // Restore Sybil sessions from the local browser shortly after startup so a
-  // fresh browser sign-in works with no extra click in the panel.
-  let sybilStartupTimer = setTimeout(() => {
-    (async () => {
-      let changed = false;
-      for (const acc of getState().accounts?.sybil || []) {
-        if (acc.enabled === false || acc.autoSession === false) continue;
-        if (acc.oauth && getSybilSession(acc.id)?.cookie && !acc.needsRelogin) continue;
-        const healed = await importSybilFromBrowserFor(acc);
-        if (healed.ok) {
-          changed = true;
-          log.info(`Sybil session restored from ${healed.browser || "browser"} for ${acc.label}`, {
-            type: "recover", providerId: "sybil", provider: "Sybil",
-            accountId: acc.id, account: acc.label || "", reason: "startup_browser_session",
-          });
-        }
-      }
-      if (changed) await refreshProviders();
-    })().catch(() => {});
-  }, 1500);
-  sybilStartupTimer.unref?.();
 
   const updateTimer = setInterval(() => {
     checkUpdate({ getState, log, emit, assetForPlatform: pickAsset }).catch(() => {});
@@ -651,9 +261,13 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
             if (!current || current.enabled === false || !current.token) return null;
             const stillFailed = current.lastStatus === "error" && current.lastError;
             if (Number(current.cooldownUntil || 0) <= Date.now() && !stillFailed) return null;
-            await paceGate.acquire(provider, current.id);
-            const probe = await testAccount(provider, current, sendApiKeyRequest);
-            return { probe, accountId: accId };
+            const release = await paceGate.acquireConcurrent(provider, current.id);
+            try {
+              const probe = await testAccount(provider, current, sendApiKeyRequest);
+              return { probe, accountId: accId };
+            } finally {
+              release();
+            }
           });
           if (!result?.probe?.ok) continue;
           // The account could have been removed while the probe was running.
@@ -671,22 +285,6 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
           await refreshProviders();
         } catch {}
       }
-      // Sybil: an account that lost its session (or was carried over from the
-      // old API-key build) re-reads the signed-in browser session automatically.
-      let sybilChanged = false;
-      for (const acc of [...(getState().accounts?.sybil || [])]) {
-        if (acc.enabled === false || acc.autoSession === false) continue;
-        if (acc.oauth && !acc.needsRelogin && getSybilSession(acc.id)?.cookie) continue;
-        const healed = await importSybilFromBrowserFor(acc);
-        if (healed.ok) {
-          sybilChanged = true;
-          log.info(`Sybil session restored from ${healed.browser || "browser"} for ${acc.label}`, {
-            type: "recover", providerId: "sybil", provider: "Sybil",
-            accountId: acc.id, account: acc.label || "", reason: "periodic_browser_session",
-          });
-        }
-      }
-      if (sybilChanged) await refreshProviders();
     } finally {
       recheckBusy = false;
     }
@@ -779,7 +377,7 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
       for (const acc of targets) {
         const accId = acc.id;
         const probeAccount = { ...acc };
-        const release = await paceGate.acquire(provider, acc.id);
+        const release = await paceGate.acquireConcurrent(provider, acc.id);
         try {
           const r = await testAccount(provider, probeAccount, sendApiKeyRequest);
           // Re-read the live account after the network call. The row may have
@@ -789,10 +387,24 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
           if (fresh) {
             if (r.ok) {
               clearAccountError(fresh);
-              if (r.usage) fresh.quotaRemaining = r.usage.remaining_tokens ?? fresh.quotaRemaining;
-              if (r.quotaRemaining != null) fresh.quotaRemaining = r.quotaRemaining;
+              if (provider.id === "sybil") {
+                // Sybil does not expose a remaining-token field; use the local
+                // 24-hour input-token ledger instead of the RPM header.
+                if (r.usage) recordSybilInputTokens(fresh, inputTokensOf(r.usage));
+              } else {
+                if (r.usage) fresh.quotaRemaining = r.usage.remaining_tokens ?? fresh.quotaRemaining;
+                if (r.quotaRemaining != null) fresh.quotaRemaining = r.quotaRemaining;
+              }
             } else {
-              const classified = classifyError({ status: r.status, message: `${r.stage}: ${r.detail}`, stage: r.stage }, { provider });
+              const classified = classifyError({
+                status: r.status,
+                code: r.code,
+                reason: r.reason,
+                metadata: r.metadata,
+                headers: r.headers,
+                message: `${r.stage}: ${r.detail}`,
+                stage: r.stage,
+              }, { provider });
               applyErrorToAccount(fresh, classified);
               log.warn(`Account test ${provider.label} / ${fresh.label}: ${reasonLabel(classified)}`, {
                 type: "account_state", providerId, provider: provider.label, accountId: fresh.id, account: fresh.label || "",
@@ -828,55 +440,6 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
       };
     }
 
-    if (provider.uiManager === "oauth-token-multi-account") {
-      const list = getAccounts(getState(), providerId).filter((a) => a.oauth);
-      const targets = list.filter((a) => a.id === accountId);
-      if (!targets.length) {
-        return { ok: false, provider: providerId, label: provider.label, ms: Date.now() - started, stage: "account_selection", detail: "Account not found or needs re-login", results: [] };
-      }
-      const results = [];
-      for (const acc of targets) {
-        const accId = acc.id;
-        const probe = {
-          model: provider.model,
-          messages: [{ role: "user", content: "Reply with the single word: ok" }],
-          max_tokens: 128,
-          stream: false,
-        };
-        const release = await paceGate.acquire(provider, acc.id);
-        try {
-          const r = await testAccount(provider, acc, async (p, a, body, opts) => {
-            const res = await callSybilAccount(a, body, { ...opts, signal: opts?.signal || AbortSignal.timeout(30000) });
-            return { stream: false, body: res.body, response: { status: 200 }, usage: res.body?.usage || null };
-          });
-          const fresh = (getState().accounts?.[providerId] || []).find((a) => a.id === accId);
-          if (fresh) {
-            if (r.ok) {
-              clearAccountError(fresh);
-              fresh.lastUsedAt = Date.now();
-              recordSybilInputTokens(fresh, inputTokensOf(r.usage));
-            } else {
-              const classified = classifyError({ status: r.status, message: r.detail, stage: r.stage }, { provider });
-              applyErrorToAccount(fresh, classified);
-              log.warn(`Account test ${provider.label} / ${fresh.label}: ${reasonLabel(classified)}`, {
-                type: "account_state", providerId, provider: provider.label, accountId: fresh.id, account: fresh.label || "",
-                errorKind: classified.kind, reason: reasonLabel(classified), status: classified.status,
-                unlockAt: classified.unlockAt ? new Date(classified.unlockAt).toISOString() : "",
-                message: classified.message.slice(0, 300),
-              });
-            }
-            save(getState());
-          }
-          results.push({ accountId: accId, label: fresh?.label || acc.label, ...r, errorKind: r.ok ? "" : fresh?.errorKind || "", reason: r.ok ? "" : fresh?.errorReason || "" });
-        } finally {
-          release?.();
-        }
-      }
-      const ok = results.some((r) => r.ok);
-      const first = results[0];
-      await refreshProviders();
-      return { ok, provider: providerId, label: provider.label, ms: Date.now() - started, status: first.status, stage: first.stage, detail: first.detail, results };
-    }
 
     // Vendored providers (WorkBuddy / OAuth multi-account):
     // 1. Select the one requested account.
@@ -1046,7 +609,7 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
       case "add-account": {
         const id = String(payload.providerId || "");
         const provider = PROVIDER_BY_ID.get(id);
-        if (!provider || (provider.uiManager !== "api-key-multi-account" && provider.uiManager !== "oauth-token-multi-account")) throw new Error("Invalid provider");
+        if (!provider || provider.uiManager !== "api-key-multi-account") throw new Error("Invalid provider");
         const list = s.accounts[id] || (s.accounts[id] = []);
         const acc = createAccountRecord(provider, payload, list);
         list.push(acc);
@@ -1054,146 +617,6 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
         log.info(`Account added for ${provider.label}`);
         await refreshProviders();
         return acc.id;
-      }
-      case "sybil-add": {
-        // Add a Sybil account only when a valid session is actually captured:
-        // no placeholder row is created before login succeeds.
-        const scan = readSybilCookiesFromBrowsers();
-        let imported = null;
-        let browserName = "";
-        for (const candidate of scan.cookies) {
-          try {
-            const result = await importSybilCookie(candidate.value);
-            const dup = findSybilDuplicate(result, "");
-            if (dup) throw new Error(`This Sybil account is already added as ${dup.label || "another account"}`);
-            imported = result;
-            browserName = candidate.browser || "";
-            break;
-          } catch (err) {
-            if (/already added/i.test(err?.message || "")) throw err;
-            if (err?.status === 401) continue;
-          }
-        }
-        if (imported) {
-          // Re-read the account list after the network validation: another
-          // action may have removed or added rows in the meantime.
-          const current = getState();
-          const list = current.accounts?.sybil || (current.accounts.sybil = []);
-          const dup = findSybilDuplicate(imported, "");
-          if (dup) throw new Error(`This Sybil account is already added as ${dup.label || "another account"}`);
-          const acc = createAccountRecord(PROVIDER_BY_ID.get("sybil"), {}, list);
-          list.push(acc);
-          attachSybilSession(acc, imported, browserName);
-          log.info(`Account added for Sybil`);
-          log.info(`Sybil session imported from ${browserName || "browser"} as ${maskEmail(imported.email) || "account"}`);
-          await refreshProviders();
-          return { done: true, accountId: acc.id, label: acc.label || "", browser: browserName, email: maskEmail(imported.email) };
-        }
-        // Reuse an open waiting tab for a new account instead of cancelling it
-        // and opening a second tab. Waits for other existing accounts are not
-        // touched.
-        for (const existing of sybilLoginWaits.values()) {
-          if (existing.status === "waiting" && !existing.accountId && existing.url) {
-            return { pending: true, id: existing.id, url: existing.url };
-          }
-        }
-        const wait = startSybilLoginWait(null);
-        const port = server.address()?.port || getState().port;
-        const url = `http://127.0.0.1:${port}/sybil-login.html?id=${wait.id}&accountId=`;
-        wait.url = url;
-        const opened = typeof openExternal === "function" ? openExternal(url) : false;
-        if (opened === false) {
-          finishSybilWait(wait, "cancelled", { reason: "browser_open_failed" });
-          throw new Error("Could not open the default browser");
-        }
-        log.info("Sybil sign-in tab opened for a new account");
-        return { pending: true, id: wait.id, url };
-      }
-      case "sybil-login-open": {
-        const accId = String(payload.accountId || "");
-        const acc = accId ? currentSybilAccount(accId) : null;
-        if (accId && !acc) throw new Error("Account not found");
-        for (const existing of sybilLoginWaits.values()) {
-          if (existing.status !== "waiting") continue;
-          if ((accId && existing.accountId === accId) || (!accId && !existing.accountId)) {
-            if (existing.url) return { id: existing.id, url: existing.url };
-            finishSybilWait(existing, "cancelled", { reason: "superseded" });
-          }
-        }
-        const wait = startSybilLoginWait(acc);
-        const port = server.address()?.port || getState().port;
-        const url = `http://127.0.0.1:${port}/sybil-login.html?id=${wait.id}&accountId=${encodeURIComponent(acc?.id || "")}`;
-        wait.url = url;
-        const opened = typeof openExternal === "function" ? openExternal(url) : false;
-        if (opened === false) {
-          finishSybilWait(wait, "cancelled", { reason: "browser_open_failed" });
-          throw new Error("Could not open the default browser");
-        }
-        log.info(`Sybil sign-in tab opened for ${acc?.label || acc?.id || "a new account"}`);
-        return { id: wait.id, url };
-      }
-      case "sybil-login-status": {
-        const wait = sybilLoginWaits.get(String(payload.id || ""));
-        if (!wait) return { status: "expired", reason: "" };
-        if (payload.page === true) {
-          wait.pageSeen = true;
-          wait.lastPageSeenAt = Date.now();
-        }
-        return {
-          status: wait.status,
-          reason: wait.reason || "",
-          label: wait.label || "",
-          browser: wait.browser || "",
-          email: wait.email || "",
-          accountId: wait.accountId,
-        };
-      }
-      case "sybil-login-cancel": {
-        const wait = sybilLoginWaits.get(String(payload.id || ""));
-        return await cancelSybilLoginWait(wait, String(payload.reason || "cancelled"));
-      }
-      case "sybil-import": {
-        const accId = String(payload.accountId || "");
-        const acc = currentSybilAccount(accId);
-        if (!acc) throw new Error("Account not found");
-        let imported = null;
-        let browserName = "";
-        if (typeof payload.cookie === "string" && payload.cookie.trim()) {
-          const rawCookie = extractCookieFromInput(payload.cookie);
-          imported = await importSybilCookie(rawCookie);
-          // The row could be deleted while the cookie is validated.
-          const current = currentSybilAccount(accId);
-          if (!current) throw new Error("Account not found");
-          const dup = findSybilDuplicate(imported, accId);
-          if (dup) throw new Error(`This Sybil account is already added as ${dup.label || "another account"}`);
-          attachSybilSession(current, imported, browserName);
-          log.info(`Sybil session ${browserName ? "imported from " + browserName : "imported"} as ${maskEmail(imported.email) || "account"}`);
-          await refreshProviders();
-          return { label: current.label || imported.label || "", browser: browserName, email: maskEmail(imported.email) };
-        } else {
-          const auto = await importSybilFromBrowserFor(acc);
-          if (!auto.ok) throw new Error(auto.error);
-          log.info(`Sybil session ${auto.browser ? "imported from " + auto.browser : "imported"} as ${auto.email || "account"}`);
-          await refreshProviders();
-          return { label: auto.label, browser: auto.browser, email: auto.email };
-        }
-      }
-      case "sybil-sign-out": {
-        const accId = String(payload.accountId || "");
-        clearSybilSession(accId);
-        sybilBridge.invalidate(accId);
-        const current = getState();
-        const acc = (current.accounts?.sybil || []).find((a) => a.id === accId);
-        if (acc) {
-          acc.oauth = false;
-          acc.needsRelogin = true;
-          acc.autoSession = false;
-          acc.errorReason = "Needs re-login";
-          delete acc.sessionBrowser;
-          save(current);
-        }
-        await refreshProviders();
-        return true;
       }
       case "update-account": {
         const id = String(payload.providerId || "");
@@ -1204,15 +627,6 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
         if (provider?.uiManager === "oauth-multi-account") {
           if (typeof payload.enabled === "boolean") await adapters.get(id).toggleAccount(acc.id, payload.enabled);
           if (payload.cooldownUntil === 0) await adapters.get(id).resetAccount(acc.id);
-          log.info("Account updated");
-          await refreshProviders();
-          return true;
-        }
-        if (provider?.uiManager === "oauth-token-multi-account") {
-          if (typeof payload.label === "string") acc.label = payload.label.trim() || acc.label;
-          if (typeof payload.enabled === "boolean") acc.enabled = payload.enabled;
-          if (payload.cooldownUntil === 0) clearAccountError(acc);
-          save(s);
           log.info("Account updated");
           await refreshProviders();
           return true;
@@ -1237,10 +651,6 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
           await adapters.get(id).removeAccount(accountId);
           log.info("Account removed");
         } else {
-          if (provider.uiManager === "oauth-token-multi-account") {
-            clearSybilSession(accountId);
-            sybilBridge.invalidate(accountId);
-          }
           const current = getState();
           current.accounts[id] = (current.accounts?.[id] || []).filter((a) => a.id !== accountId);
           save(current);
@@ -1421,11 +831,9 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
   // Synchronous teardown for OS shutdown / signals: stop timers, close the
   // listening socket and kill the WorkBuddy child without waiting.
   function stopSync() {
-    clearTimeout(sybilStartupTimer);
     clearTimeout(initialUpdateTimer);
     clearInterval(updateTimer);
     clearInterval(recheckTimer);
-    for (const wait of sybilLoginWaits.values()) cleanupSybilWait(wait);
     try { server.close(); } catch {}
     try { workbuddy.stop(); } catch {}
   }

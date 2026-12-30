@@ -5,11 +5,6 @@
 export const SYBIL_FREE_INPUT_TOKENS = 5_000_000;
 export const SYBIL_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const SYBIL_FALLBACK_COOLDOWN_MS = 60 * 60 * 1000;
-export const SYBIL_SESSION_ENDPOINT = "https://sybil.com/api/inference/session";
-export const SYBIL_ACCOUNT_ENDPOINT = "https://sybil.com/api/account/me";
-export const SYBIL_HUB_ENDPOINT = "https://api.hub.sybil.com/hub/chat/completions";
-export const SYBIL_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
-export const SYBIL_COOKIE_NAME = "__Host-sybilx-session";
 
 // Upstream message example:
 // "New free accounts (first 3 days) can use 5M input tokens per 24 hours.
@@ -55,38 +50,5 @@ export function sybilInputUsed(account, now = Date.now()) {
 export function inputTokensOf(usage) {
   if (!usage || typeof usage !== "object") return 0;
   return Number(usage.prompt_tokens ?? usage.input_tokens ?? usage.promptTokens ?? usage.inputTokens) || 0;
-}
-
-// Translate a FreeGate OpenAI-compatible chat request into the Sybil Hub web
-// request format captured from sybil.com/chat. No web-only system prompt or
-// web tools are injected.
-export function toSybilWebBody(body, fixedModel = SYBIL_MODEL) {
-  const out = { ...body, model: fixedModel };
-  delete out.max_completion_tokens;
-  delete out.max_output_tokens;
-  return out;
-}
-
-// Translate a Sybil Hub SSE frame into an OpenAI-compatible SSE frame.
-// Keeps reasoning_content and tool_calls when the web path exposes them.
-export function translateSybilWebFrame(frame, fixedModel) {
-  if (!frame || typeof frame !== "object") return frame;
-  const out = { ...frame, model: fixedModel };
-  if (Array.isArray(out.choices)) {
-    out.choices = out.choices.map((choice) => {
-      if (!choice || typeof choice !== "object") return choice;
-      const copy = { ...choice };
-      if (copy.delta && typeof copy.delta === "object") {
-        copy.delta = { ...copy.delta };
-        delete copy.delta.model;
-      }
-      if (copy.message && typeof copy.message === "object") {
-        copy.message = { ...copy.message };
-        delete copy.message.model;
-      }
-      return copy;
-    });
-  }
-  return out;
 }
 

@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createCipheriv, createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { APP_CONTEXT, APP_MAX_OUTPUT, FIXED_MODEL, PROVIDERS, sharedLimits } from "../src/providers.js";
@@ -19,11 +18,9 @@ import { PaceGate, testAccount } from "../src/accounts.js";
 import { createUsageTracker, extractUsage, normalizeUsage, usageSnapshot } from "../src/usage.js";
 import { accountTestModelChain, createAccountRecord } from "../src/server.js";
 import { parseErrorBody } from "../src/adapters.js";
-import { sybilCooldownUntil, recordSybilInputTokens, sybilInputUsed, toSybilWebBody, translateSybilWebFrame } from "../src/sybil.js";
+import { sybilCooldownUntil, recordSybilInputTokens, sybilInputUsed } from "../src/sybil.js";
 import { classifyError, applyErrorToAccount, parseUnlockTime, reasonLabel } from "../src/errors.js";
-import { purgeLegacySybilKeys } from "../src/state.js";
-import { extractSybilError, createSybilSessionBridge, loadSybilSessions, storeSybilSession, clearSybilSession, importSybilCookie, maskEmail, removeLegacySybilOAuth } from "../src/sybil-session.js";
-import { readSybilCookiesFromBrowsers, extractCookieFromInput, deriveChromiumKey, openSqliteDatabase, decryptChromiumAesCbc, validateSybilCookie, mintSybilWebGrant } from "../src/sybil-browser-session.js";
+import { purgeLegacySybilSessions } from "../src/state.js";
 import { enableAutostart, disableAutostart, shouldStartFromAutostart } from "../src/autostart.js";
 
 function fakeReq(body = {}) {
@@ -87,6 +84,7 @@ test("state normalization stamps the current app version without touching stored
   assert.equal(s.port, 5099);
   assert.equal(s.accounts.megaseek[0].token, "k");
 });
+
 
 test("state normalization drops accounts and settings of providers removed from the table", () => {
   const s = normalizeState({
@@ -360,10 +358,11 @@ test("mapping table is the only source of providers and global context is 195000
   const sybil = PROVIDERS.find((p) => p.id === "sybil");
   assert.equal(sybil?.priority, 4);
   assert.equal(sybil?.model, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
-  assert.equal(sybil?.baseUrl, "https://api.hub.sybil.com/v1/chat/completions");
-  assert.equal(sybil?.auth, "browser-session");
-  assert.equal(sybil?.uiManager, "oauth-token-multi-account");
-  assert.match(sybil?.description || "", /browser session/i);
+  assert.equal(sybil?.baseUrl, "https://api.hub.sybil.com/v1");
+  assert.equal(sybil?.auth, "bearer-user-key");
+  assert.equal(sybil?.uiManager, "api-key-multi-account");
+  assert.equal(sybil?.site, "https://sybil.com/keys");
+  assert.match(sybil?.description || "", /API key/i);
   assert.equal(sybil?.ratePerMinute, 12);
   assert.equal(sybil?.maxConcurrent, 2);
   assert.match(sybil?.description || "", /1 Jan 2027/i);
@@ -658,8 +657,8 @@ test("Sybil 429 failover cools only the failing account and moves to the next ac
   const state = normalizeState({
     accounts: {
       sybil: [
-        { id: "s1", label: "First", oauth: true },
-        { id: "s2", label: "Second", oauth: true },
+        { id: "s1", label: "First", token: "sn4_1" },
+        { id: "s2", label: "Second", token: "sn4_2" },
       ],
     },
     disabledProviders: PROVIDERS.filter((p) => p.id !== "sybil").map((p) => p.id),
@@ -695,7 +694,7 @@ test("error classifier distinguishes holds, quotas, auth, config, transient and 
   assert.equal(hold.kind, "new_account_hold");
   assert.equal(hold.unlockAt, Date.parse("2099-12-29T23:32:00Z"));
   assert.match(reasonLabel(hold), /API hold until/);
-  const daily = classifyError(extractSybilError({ error: { code: 429, message: dailyBody, metadata: { reason: "free_tier_daily_tokens" } } }, 429));
+  const daily = classifyError({ status: 429, message: dailyBody, code: 429, metadata: { reason: "free_tier_daily_tokens" } });
   assert.equal(daily.kind, "rate_limited");
   assert.equal(daily.unlockAt, Date.parse("2099-12-29T18:29:00Z"));
   assert.match(reasonLabel(daily), /Daily quota until/);
@@ -736,51 +735,30 @@ test("error classifier parses Retry-After headers and uses generic cooldown only
   assert.equal(noTime.cooldownMs, 3600000);
 });
 
-test("Sybil web translation produces OpenAI-compatible frames with reasoning and tool calls", () => {
-  const body = toSybilWebBody({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "hi" }], max_completion_tokens: 100 });
-  assert.equal(body.model, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
-  assert.equal(body.max_completion_tokens, undefined);
-  const frame = translateSybilWebFrame({
-    id: "x", object: "chat.completion.chunk", model: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
-    choices: [{ index: 0, delta: { reasoning_content: "thinking", content: "ok", model: "internal" }, finish_reason: null }],
-  }, "deepseek-v4.1-flash");
-  assert.equal(frame.model, "deepseek-v4.1-flash");
-  assert.equal(frame.choices[0].delta.reasoning_content, "thinking");
-  assert.equal(frame.choices[0].delta.content, "ok");
-  assert.equal("model" in frame.choices[0].delta, false);
-  const tool = translateSybilWebFrame({
-    choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: "calc", arguments: "{}" } }] }, finish_reason: null }],
-  }, "deepseek-v4.1-flash");
-  assert.equal(tool.choices[0].delta.tool_calls[0].function.name, "calc");
-});
-
-test("legacy Sybil API-key accounts are purged without breaking startup", () => {
+test("legacy browser-session Sybil rows are purged while API-key rows survive", () => {
   const s = normalizeState({ accounts: {
     sybil: [
-      { id: "s1", label: "Old key", token: "sk-secret" },
+      { id: "s1", label: "API key", token: "sn4_key" },
       { id: "s2", label: "OAuth", oauth: true },
       { id: "s3", label: "Signed out", oauth: false, needsRelogin: true },
     ],
     megaseek: [{ id: "m1", label: "Mega", token: "k" }],
-  }, stickyProviderId: "sybil", stickyAccountId: "s1" });
-  assert.equal(purgeLegacySybilKeys(s), true);
-  assert.equal(s.accounts.sybil.length, 2);
-  assert.equal(s.accounts.sybil[0].oauth, true);
-  assert.equal(s.accounts.sybil[1].id, "s3");
-  assert.equal(s.accounts.sybil[1].needsRelogin, true);
-  assert.equal(s.accounts.sybil[0].token, undefined);
-  assert.equal(s.stickyProviderId, "");
+  }, stickyProviderId: "sybil", stickyAccountId: "s2" });
+  assert.equal(purgeLegacySybilSessions(s), true);
+  assert.deepEqual(s.accounts.sybil.map((a) => a.id), ["s1"]);
+  assert.equal(s.accounts.sybil[0].token, "sn4_key");
+  assert.equal(s.stickyAccountId, "");
   assert.equal(s.accounts.megaseek[0].token, "k");
 });
 
-test("failover skips cooling, needs-relogin and local-quota-exhausted accounts, then returns after unlock", async () => {
+test("failover skips cooling and disabled accounts, then returns after unlock", async () => {
   const unlock = Date.now() + 3600_000;
   const state = normalizeState({
     accounts: {
       sybil: [
-        { id: "s1", label: "Cooling", oauth: true, cooldownUntil: unlock, errorKind: "rate_limited" },
-        { id: "s2", label: "Needs login", oauth: true, needsRelogin: true },
-        { id: "s3", label: "Healthy", oauth: true },
+        { id: "s1", label: "Cooling", token: "sn4_1", cooldownUntil: unlock, errorKind: "rate_limited" },
+        { id: "s2", label: "Disabled", token: "sn4_2", enabled: false },
+        { id: "s3", label: "Healthy", token: "sn4_3" },
       ],
     },
     disabledProviders: PROVIDERS.filter((p) => p.id !== "sybil").map((p) => p.id),
@@ -804,20 +782,20 @@ test("failover skips cooling, needs-relogin and local-quota-exhausted accounts, 
   assert.equal(calls[calls.length - 1], "s3", "sticky healthy account stays active until it fails");
 });
 
-test("Sybil add-account creates an OAuth-only record without requiring an API key", () => {
+test("Sybil add-account requires a real API key", () => {
   const provider = PROVIDERS.find((p) => p.id === "sybil");
-  const account = createAccountRecord(provider, {}, []);
-  assert.match(account.label, /^Sybil account/);
-  assert.equal(account.oauth, false);
-  assert.equal(account.token, undefined);
+  const account = createAccountRecord(provider, { token: "sn4_test_key" }, []);
+  assert.equal(account.token, "sn4_test_key");
+  assert.equal(account.label, "Account 1");
   assert.equal(account.enabled, true);
+  assert.throws(() => createAccountRecord(provider, {}, []), /API key is empty/);
   assert.throws(() => createAccountRecord(PROVIDERS.find((p) => p.id === "megaseek"), {}, []), /API key is empty/);
 });
 
-test("oauth-token provider allows add-account and reports unconfigured instead of down", async () => {
+test("Sybil provider reports unconfigured instead of down when no API key is saved", async () => {
   const s = normalizeState({ accounts: { sybil: [] } });
   const adapters = new Map(PROVIDERS.map((p) => [p.id, {
-    status: async () => p.id === "sybil" ? { ready: false, auth: false, accountCount: 0, activeCount: 0, note: "Sign in to add a Sybil account" } : { ready: true, auth: true },
+    status: async () => p.id === "sybil" ? { ready: false, auth: false, accountCount: 0, activeCount: 0, note: "Add an account or API key" } : { ready: true, auth: true },
     call: async () => ({ body: {} }),
   }]));
   const router = createRouter({ adapters, getState: () => s, saveState: () => {}, paceGate: new PaceGate(), log: createLogger() });
@@ -836,420 +814,91 @@ test("router account snapshot reports a failed test as Error instead of Active",
   assert.equal(row.accounts[0].errorReason, "Invalid credentials");
 });
 
-function sqliteSerialInt(n) {
-  if (n === 0) return { type: 8, bytes: Buffer.alloc(0) };
-  if (n === 1) return { type: 9, bytes: Buffer.alloc(0) };
-  if (n >= -128 && n <= 127) return { type: 1, bytes: Buffer.from([n & 0xff]) };
-  if (n >= -32768 && n <= 32767) { const b = Buffer.alloc(2); b.writeInt16BE(n); return { type: 2, bytes: b }; }
-  if (n >= -2147483648 && n <= 2147483647) { const b = Buffer.alloc(4); b.writeInt32BE(n); return { type: 4, bytes: b }; }
-  const b = Buffer.alloc(8); b.writeBigInt64BE(BigInt(n)); return { type: 6, bytes: b };
-}
-function sqliteSerialText(text) {
-  const bytes = Buffer.from(String(text), "utf8");
-  return { type: bytes.length * 2 + 13, bytes };
-}
-function sqliteSerialBlob(bytes) {
-  return { type: bytes.length * 2 + 12, bytes };
-}
-function sqliteVarint(n) {
-  if (n < 0x80) return Buffer.from([n]);
-  const out = [];
-  let v = n;
-  while (v > 0) { out.unshift(v & 0x7f); v = Math.floor(v / 128); }
-  for (let i = 0; i < out.length - 1; i++) out[i] |= 0x80;
-  return Buffer.from(out);
-}
-function sqliteRecord(serials) {
-  const typeBytes = Buffer.concat(serials.map((v) => sqliteVarint(v.type)));
-  const dataBytes = Buffer.concat(serials.map((v) => v.bytes));
-  let headerLen = 1 + typeBytes.length;
-  let headerVar = sqliteVarint(headerLen);
-  while (headerVar.length + typeBytes.length !== headerLen) {
-    headerLen = headerVar.length + typeBytes.length;
-    headerVar = sqliteVarint(headerLen);
-  }
-  return Buffer.concat([headerVar, typeBytes, dataBytes]);
-}
-function sqliteLeafPage(cells, { isPage1 = false } = {}) {
-  const pageSize = 4096;
-  const page = Buffer.alloc(pageSize);
-  if (isPage1) {
-    page.write("SQLite format 3\0", 0, "latin1");
-    page.writeUInt16BE(pageSize, 16);
-    page.writeUInt8(1, 18);
-    page.writeUInt8(1, 19);
-    page.writeUInt8(0, 20);
-    page.writeUInt8(64, 21);
-    page.writeUInt8(32, 22);
-    page.writeUInt8(32, 23);
-    page.writeUInt32BE(1, 24);
-    page.writeUInt32BE(2, 28);
-    page.writeUInt32BE(0, 32);
-    page.writeUInt32BE(0, 36);
-    page.writeUInt32BE(1, 40);
-    page.writeUInt32BE(4, 44);
-    page.writeUInt32BE(0, 48);
-    page.writeUInt32BE(0, 52);
-    page.writeUInt32BE(1, 56);
-    page.writeUInt32BE(0, 60);
-    page.writeUInt32BE(0, 64);
-    page.writeUInt32BE(0, 68);
-    page.writeUInt32BE(1, 92);
-    page.writeUInt32BE(3045000, 96);
-  }
-  const base = isPage1 ? 100 : 0;
-  const cellBlocks = cells.map((c) => Buffer.concat([sqliteVarint(c.payload.length), sqliteVarint(c.rowid), c.payload]));
-  const total = cellBlocks.reduce((sum, b) => sum + b.length, 0);
-  page.writeUInt8(0x0d, base);
-  page.writeUInt16BE(0, base + 1);
-  page.writeUInt16BE(cells.length, base + 3);
-  page.writeUInt16BE(4096 - total, base + 5);
-  page.writeUInt8(0, base + 7);
-  let writeOff = 4096;
-  cellBlocks.forEach((block, i) => {
-    writeOff -= block.length;
-    block.copy(page, writeOff);
-    page.writeUInt16BE(writeOff, base + 8 + i * 2);
-  });
-  return page;
-}
-function buildSqliteFixture(filePath, { tableName, createSql, columns, rows }) {
-  const schemaPayload = sqliteRecord([
-    sqliteSerialText("table"),
-    sqliteSerialText(tableName),
-    sqliteSerialText(tableName),
-    sqliteSerialInt(2),
-    sqliteSerialText(createSql),
-  ]);
-  const schemaPage = sqliteLeafPage([{ rowid: 1, payload: schemaPayload }], { isPage1: true });
-  const tableCells = rows.map((values, i) => ({
-    rowid: i + 1,
-    payload: sqliteRecord(values),
-  }));
-  const tablePage = sqliteLeafPage(tableCells);
-  writeFileSync(filePath, Buffer.concat([schemaPage, tablePage]));
-}
-
-test("the SQLite reader and Chrome v11 AES-CBC decryption recover a stored cookie", () => {
-  const dir = mkdtempSync(join(tmpdir(), "fg-chrome-db-"));
-  try {
-    const host = "sybil.com";
-    const value = "test-session-cookie-0000000000000000000";
-    const secret = "test-safe-storage";
-    const key = deriveChromiumKey(secret, 1);
-    const iv = Buffer.alloc(16, 0x20);
-    const cipher = createCipheriv("aes-128-cbc", key, iv);
-    const encrypted = Buffer.concat([
-      Buffer.from("v11", "latin1"),
-      cipher.update(Buffer.concat([createHash("sha256").update(host).digest(), Buffer.from(value, "utf8")])),
-      cipher.final(),
-    ]);
-    const expiresUtc = Math.round(((Date.now() + 86400000) / 1000 + 11644473600) * 1e6);
-    const createSql = "CREATE TABLE cookies(creation_utc INTEGER NOT NULL,host_key TEXT NOT NULL,top_frame_site_key TEXT NOT NULL,name TEXT NOT NULL,value TEXT NOT NULL,encrypted_value BLOB NOT NULL,path TEXT NOT NULL,expires_utc INTEGER NOT NULL)";
-    buildSqliteFixture(join(dir, "Cookies"), {
-      tableName: "cookies",
-      createSql,
-      columns: ["creation_utc", "host_key", "top_frame_site_key", "name", "value", "encrypted_value", "path", "expires_utc"],
-      rows: [[
-        sqliteSerialInt(1), sqliteSerialText(host), sqliteSerialText(""), sqliteSerialText("__Host-sybilx-session"),
-        sqliteSerialText(""), sqliteSerialBlob(encrypted), sqliteSerialText("/"), sqliteSerialInt(expiresUtc),
-      ]],
-    });
-    const db = openSqliteDatabase(join(dir, "Cookies"));
-    const table = db.tableRows("cookies");
-    assert.equal(table.rows.length, 1);
-    const row = table.rows[0];
-    assert.equal(row.name, "__Host-sybilx-session");
-    assert.equal(row.host_key, host);
-    assert.equal(decryptChromiumAesCbc(row.encrypted_value, key, row.host_key), value);
-    // The browser scan with a Chromium store decrypts through the keyring hook.
-    const scan = readSybilCookiesFromBrowsers({
-      stores: [{ type: "chromium", browser: "Chrome", profile: "Default", cookiesPath: join(dir, "Cookies"), localStatePath: "" }],
-      platform: "linux",
-      now: Date.now(),
-      getLinuxSecret: () => secret,
-    });
-    assert.equal(scan.cookies.length, 1);
-    assert.equal(scan.cookies[0].value, value);
-    assert.equal(scan.cookies[0].browser, "Chrome");
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+test("Sybil API key is sent as Bearer to the Hub and uses the fixed model", () => {
+  const provider = PROVIDERS.find((p) => p.id === "sybil");
+  assert.equal(provider.baseUrl, "https://api.hub.sybil.com/v1");
+  const account = createAccountRecord(provider, { token: "sn4_key_123456" }, []);
+  assert.equal(account.token, "sn4_key_123456");
 });
 
-test("Sybil cookie extraction accepts a raw value, a Cookie header and rejects garbage", () => {
-  assert.equal(extractCookieFromInput("abcd1234efgh5678ijkl"), "abcd1234efgh5678ijkl");
-  assert.equal(extractCookieFromInput("__Host-sybilx-session=abcd1234efgh5678ijkl; other=1"), "abcd1234efgh5678ijkl");
-  assert.equal(extractCookieFromInput("Cookie: __Host-sybilx-session=abcd1234efgh5678ijkl"), "abcd1234efgh5678ijkl");
-  assert.throws(() => extractCookieFromInput("abc"), /not valid/);
-  assert.throws(() => extractCookieFromInput(""), /not valid/);
-  assert.equal(maskEmail("user@example.com"), "u***@example.com");
-  assert.equal(maskEmail(""), "");
-});
-
-test("Sybil browser scan reads a plaintext Firefox-style cookie store and skips expired cookies", () => {
-  const dir = mkdtempSync(join(tmpdir(), "fg-ff-cookies-"));
-  try {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const createSql = "CREATE TABLE moz_cookies(id INTEGER PRIMARY KEY, host TEXT, name TEXT, value TEXT, expiry INTEGER)";
-    buildSqliteFixture(join(dir, "cookies.sqlite"), {
-      tableName: "moz_cookies",
-      createSql,
-      columns: ["id", "host", "name", "value", "expiry"],
-      rows: [
-        [sqliteSerialInt(1), sqliteSerialText("sybil.com"), sqliteSerialText("__Host-sybilx-session"), sqliteSerialText("live-session-value-1234567890"), sqliteSerialInt(nowSec + 3600)],
-        [sqliteSerialInt(2), sqliteSerialText("sybil.com"), sqliteSerialText("__Host-sybilx-session"), sqliteSerialText("old-session-value-1234567890"), sqliteSerialInt(nowSec - 3600)],
-        [sqliteSerialInt(3), sqliteSerialText(".example.com"), sqliteSerialText("__Host-sybilx-session"), sqliteSerialText("other-host-value-1234567890"), sqliteSerialInt(nowSec + 3600)],
-      ],
-    });
-    const scan = readSybilCookiesFromBrowsers({
-      stores: [{ type: "firefox", browser: "Firefox", profile: "test", cookiesPath: join(dir, "cookies.sqlite") }],
-      platform: "linux",
-      now: nowSec * 1000,
-    });
-    assert.equal(scan.cookies.length, 1);
-    assert.equal(scan.cookies[0].value, "live-session-value-1234567890");
-    assert.equal(scan.cookies[0].browser, "Firefox");
-    assert.ok(scan.cookies[0].expiresAt > Date.now());
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("legacy Sybil accounts from the CLI-OAuth build are moved to needs-relogin on startup", async () => {
-  const { createFreeGate } = await import("../src/server.js");
-  const previous = process.env.FREEGATE_DATA_DIR;
-  const dir = mkdtempSync(join(tmpdir(), "fg-sybil-migrate-"));
+test("Sybil API-key add-account and proxy call send Bearer key to the Hub", async () => {
+  const previousFetch = globalThis.fetch;
+  const previousDataDir = process.env.FREEGATE_DATA_DIR;
+  const dir = mkdtempSync(join(tmpdir(), "fg-sybil-apikey-"));
   process.env.FREEGATE_DATA_DIR = dir;
-  try {
-    const s = normalizeState({ accounts: { sybil: [{ id: "acc_old", label: "Old", oauth: true, sybilKeyPrefix: "hub_abc", needsRelogin: false }] }, accounts2: undefined });
-    let state = s;
-    const core = await createFreeGate({ getState: () => state, setState: (n) => { state = n; } });
-    assert.equal(state.accounts.sybil[0].oauth, false);
-    assert.equal(state.accounts.sybil[0].needsRelogin, true);
-    assert.equal(state.accounts.sybil[0].sybilKeyPrefix, undefined);
-    assert.equal(state.accounts.sybil[0].errorReason, "Needs re-login");
-    await core.stop();
-  } finally {
-    if (previous === undefined) delete process.env.FREEGATE_DATA_DIR;
-    else process.env.FREEGATE_DATA_DIR = previous;
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("startup merges duplicate Sybil accounts that share the same session identity", async () => {
-  const { createFreeGate } = await import("../src/server.js");
-  const previous = process.env.FREEGATE_DATA_DIR;
-  const dir = mkdtempSync(join(tmpdir(), "fg-sybil-dedupe-"));
-  process.env.FREEGATE_DATA_DIR = dir;
-  try {
-    writeFileSync(join(dir, "sybil-session.json"), JSON.stringify({
-      a1: { cookie: "same-cookie-value-000000000", sybilAccountId: "1000016360", email: "user@example.com" },
-      a2: { cookie: "same-cookie-value-000000000", sybilAccountId: "1000016360", email: "user@example.com" },
-    }));
-    const s = normalizeState({ accounts: { sybil: [
-      { id: "a1", label: "u***@example.com", oauth: true, needsRelogin: false },
-      { id: "a2", label: "u***@example.com", oauth: true, needsRelogin: false },
-    ] } });
-    let state = s;
-    const core = await createFreeGate({ getState: () => state, setState: (n) => { state = n; } });
-    assert.deepEqual(state.accounts.sybil.map((a) => a.id), ["a1"]);
-    assert.equal(state.accounts.sybil[0].sybilAccountId, "1000016360");
-    await core.stop();
-  } finally {
-    if (previous === undefined) delete process.env.FREEGATE_DATA_DIR;
-    else process.env.FREEGATE_DATA_DIR = previous;
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("startup removes empty Sybil placeholders and keeps real accounts", async () => {
-  const { createFreeGate } = await import("../src/server.js");
-  const previous = process.env.FREEGATE_DATA_DIR;
-  const dir = mkdtempSync(join(tmpdir(), "fg-sybil-cleanup-"));
-  process.env.FREEGATE_DATA_DIR = dir;
-  try {
-    const s = normalizeState({ accounts: { sybil: [
-      { id: "acc_ph", label: "Sybil account 6", oauth: false, needsRelogin: false },
-      { id: "acc_real", label: "My account", oauth: false, needsRelogin: true },
-    ] } });
-    let state = s;
-    const core = await createFreeGate({ getState: () => state, setState: (n) => { state = n; } });
-    assert.deepEqual(state.accounts.sybil.map((a) => a.id), ["acc_real"]);
-    await core.stop();
-  } finally {
-    if (previous === undefined) delete process.env.FREEGATE_DATA_DIR;
-    else process.env.FREEGATE_DATA_DIR = previous;
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("Sybil sign-in waiter opens a local login tab and stops when cancelled or the tab closes", async () => {
-  const { createFreeGate } = await import("../src/server.js");
-  const previous = process.env.FREEGATE_DATA_DIR;
-  const dir = mkdtempSync(join(tmpdir(), "fg-sybil-wait-"));
-  process.env.FREEGATE_DATA_DIR = dir;
-  try {
-    const s = normalizeState({ accounts: { sybil: [{ id: "acc_wait", label: "My Sybil account", oauth: false, needsRelogin: true }] } });
-    let state = s;
-    const opened = [];
-    const core = await createFreeGate({
-      getState: () => state,
-      setState: (n) => { state = n; },
-      openExternal: (url) => { opened.push(url); return true; },
-    });
-    const started = await core.handleIpc("sybil-login-open", { accountId: "acc_wait" });
-    assert.match(started.id, /^syb_[a-f0-9]{24}$/);
-    assert.match(opened[0], /^http:\/\/127\.0\.0\.1:\d+\/sybil-login\.html\?id=syb_[a-f0-9]{24}&accountId=acc_wait$/);
-    const waiting = await core.handleIpc("sybil-login-status", { id: started.id, page: true });
-    assert.equal(waiting.status, "waiting");
-    assert.equal(waiting.accountId, "acc_wait");
-    const cancelled = await core.handleIpc("sybil-login-cancel", { id: started.id, reason: "login_tab_closed" });
-    assert.equal(cancelled.status, "cancelled");
-    assert.equal(cancelled.reason, "login_tab_closed");
-    const after = await core.handleIpc("sybil-login-status", { id: started.id });
-    assert.equal(after.status, "cancelled");
-    assert.equal((await core.handleIpc("sybil-login-status", { id: "syb_missing" })).status, "expired");
-    await core.stop();
-  } finally {
-    if (previous === undefined) delete process.env.FREEGATE_DATA_DIR;
-    else process.env.FREEGATE_DATA_DIR = previous;
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("Sybil web session import validates the cookie with /api/account/me and stores it 0600", async () => {
-  const previous = process.env.FREEGATE_DATA_DIR;
-  const dir = mkdtempSync(join(tmpdir(), "fg-sybil-session-"));
-  process.env.FREEGATE_DATA_DIR = dir;
-  try {
-    const calls = [];
-    const fetchImpl = async (url, opts = {}) => {
-      calls.push({ url: String(url), method: opts.method, cookie: opts.headers?.Cookie, origin: opts.headers?.Origin });
-      if (String(url).endsWith("/api/account/me")) {
-        return { ok: true, status: 200, json: async () => ({ id: "1000016275", email: "user@example.com", name: "Test User", credits: "0" }) };
-      }
-      throw new Error("unexpected " + url);
-    };
-    const imported = await importSybilCookie("test-session-cookie-0000000000000000000", { fetchImpl });
-    assert.equal(imported.sybilAccountId, "1000016275");
-    assert.equal(imported.email, "user@example.com");
-    assert.equal(imported.label, "u***@example.com");
-    assert.equal(calls[0].method, "GET");
-    assert.equal(calls[0].cookie, "__Host-sybilx-session=test-session-cookie-0000000000000000000");
-    assert.equal(calls[0].origin, "https://sybil.com");
-    storeSybilSession("acc_1", imported);
-    assert.equal(loadSybilSessions().acc_1.email, "user@example.com");
-    const mode = (await import("node:fs")).statSync(join(dir, "sybil-session.json")).mode & 0o777;
-    assert.equal(mode, 0o600);
-    assert.equal(clearSybilSession("acc_1"), true);
-    assert.equal(loadSybilSessions().acc_1, undefined);
-  } finally {
-    if (previous === undefined) delete process.env.FREEGATE_DATA_DIR;
-    else process.env.FREEGATE_DATA_DIR = previous;
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("Sybil web session maps 401 on /api/account/me to needs re-login", async () => {
-  const fetchImpl = async () => ({ ok: false, status: 401, json: async () => ({ error: { message: "Sign in to continue." } }) });
-  await assert.rejects(() => validateSybilCookie("test-session-cookie-0000000000000000000", { fetchImpl }), (err) => {
-    assert.equal(err.status, 401);
-    assert.equal(err.stage, "sybil_session");
-    return true;
-  });
-});
-
-test("Sybil grant mint requires the cookie, Origin and returns endpoint/token/expiry", async () => {
   const calls = [];
-  const fetchImpl = async (url, opts = {}) => {
-    calls.push({ url: String(url), method: opts.method, headers: opts.headers, body: opts.body });
-    return { ok: true, status: 200, json: async () => ({ endpoint: "https://api.hub.sybil.com/hub/chat/completions", token: "jwt-token", expiresIn: 30, maxRequestBytes: 33554432 }) };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    if (/^http:\/\/127\.0\.0\.1:/.test(String(url))) return realFetch(url, opts);
+    calls.push({ url: String(url), headers: opts.headers });
+    assert.equal(String(url), "https://api.hub.sybil.com/v1/chat/completions");
+    assert.equal(opts.headers.Authorization, "Bearer sn4_user_key_123456");
+    return {
+      ok: true,
+      status: 200,
+      headers: new Map(),
+      json: async () => ({ id: "chatcmpl-1", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 12, completion_tokens: 3 } }),
+    };
   };
-  const grant = await mintSybilWebGrant("test-session-cookie-0000000000000000000", { fetchImpl });
-  assert.equal(grant.endpoint, "https://api.hub.sybil.com/hub/chat/completions");
-  assert.equal(grant.token, "jwt-token");
-  assert.equal(grant.expiresIn, 30);
-  assert.equal(calls[0].url, "https://sybil.com/api/inference/session");
-  assert.equal(calls[0].method, "POST");
-  assert.equal(calls[0].headers.Cookie, "__Host-sybilx-session=test-session-cookie-0000000000000000000");
-  assert.equal(calls[0].headers.Origin, "https://sybil.com");
-  assert.equal(calls[0].body, "{}");
-  await assert.rejects(() => mintSybilWebGrant("", { fetchImpl }), (err) => err.status === 401);
-});
-
-test("Sybil session bridge mints a grant, sends X-Session-ID and never uses an API key", async () => {
-  const previous = process.env.FREEGATE_DATA_DIR;
-  const dir = mkdtempSync(join(tmpdir(), "fg-sybil-call-"));
-  process.env.FREEGATE_DATA_DIR = dir;
   try {
-    storeSybilSession("acc_1", { cookie: "test-session-cookie-0000000000000000000", email: "user@example.com" });
-    const calls = [];
-    const fetchImpl = async (url, opts = {}) => {
-      calls.push({ url: String(url), headers: opts.headers, body: opts.body ? JSON.parse(opts.body) : null });
-      if (String(url).endsWith("/api/inference/session")) {
-        return { ok: true, status: 200, json: async () => ({ endpoint: "https://api.hub.sybil.com/hub/chat/completions", token: "grant-jwt", expiresIn: 30 }) };
-      }
-      if (String(url) === "https://api.hub.sybil.com/hub/chat/completions") {
-        return { ok: true, status: 200, json: async () => ({ id: "x", choices: [{ message: { content: "ok" } }], usage: { prompt_tokens: 3, completion_tokens: 1 } }) };
-      }
-      throw new Error("unexpected " + url);
-    };
-    const bridge = createSybilSessionBridge({ getSession: (id) => loadSybilSessions()[id], fetchImpl });
-    const res = await bridge.call({ id: "acc_1" }, { model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "hi" }] }, { stream: false });
-    assert.equal(calls.length, 2);
-    assert.equal(calls[0].url, "https://sybil.com/api/inference/session");
-    assert.equal(calls[1].url, "https://api.hub.sybil.com/hub/chat/completions");
-    assert.equal(calls[1].headers.Authorization, "Bearer grant-jwt");
-    assert.match(calls[1].headers["X-Session-ID"], /^[0-9a-f-]{36}$/);
-    assert.equal(calls[1].headers.Cookie, undefined);
-    assert.equal(calls[1].body.model, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
-    assert.equal(calls[0].headers.Authorization, undefined);
-    assert.equal(res.servedModel, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
-    assert.equal(res.body.model, "deepseek-v4.1-flash");
-    // second request reuses the cached grant (expiresIn 30s)
-    await bridge.call({ id: "acc_1" }, { model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "hi" }] }, { stream: false });
-    assert.equal(calls.filter((c) => c.url.endsWith("/api/inference/session")).length, 1);
-  } finally {
-    if (previous === undefined) delete process.env.FREEGATE_DATA_DIR;
-    else process.env.FREEGATE_DATA_DIR = previous;
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("Sybil bridge refreshes the grant once on hub 401 and classifies an expired session as needs re-login", async () => {
-  const previous = process.env.FREEGATE_DATA_DIR;
-  const dir = mkdtempSync(join(tmpdir(), "fg-sybil-refresh-"));
-  process.env.FREEGATE_DATA_DIR = dir;
-  try {
-    storeSybilSession("acc_1", { cookie: "test-session-cookie-0000000000000000000", email: "user@example.com" });
-    let grantCount = 0;
-    let hubCount = 0;
-    const fetchImpl = async (url) => {
-      if (String(url).endsWith("/api/inference/session")) {
-        grantCount += 1;
-        return { ok: true, status: 200, json: async () => ({ endpoint: "https://api.hub.sybil.com/hub/chat/completions", token: "grant-" + grantCount, expiresIn: 30 }) };
-      }
-      hubCount += 1;
-      if (hubCount === 1) return { ok: false, status: 401, json: async () => ({ error: { message: "Your session ended. Sign in again to continue." } }) };
-      return { ok: true, status: 200, json: async () => ({ id: "x", choices: [{ message: { content: "after refresh" } }] }) };
-    };
-    const bridge = createSybilSessionBridge({ getSession: (id) => loadSybilSessions()[id], fetchImpl });
-    const res = await bridge.call({ id: "acc_1" }, { model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "hi" }] }, { stream: false });
-    assert.equal(grantCount, 2);
-    assert.equal(hubCount, 2);
-    assert.equal(res.body.choices[0].message.content, "after refresh");
-
-    const deadFetch = async (url) => {
-      if (String(url).endsWith("/api/inference/session")) return { ok: false, status: 401, json: async () => ({ error: { message: "Sign in to continue." } }) };
-      throw new Error("must not call hub");
-    };
-    const dead = createSybilSessionBridge({ getSession: (id) => loadSybilSessions()[id], fetchImpl: deadFetch });
-    await assert.rejects(() => dead.call({ id: "acc_1" }, { model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "hi" }] }, { stream: false }), (err) => {
-      const classified = classifyError(err, { provider: PROVIDERS.find((p) => p.id === "sybil") });
-      assert.equal(classified.kind, "needs_relogin");
-      return true;
+    const { createFreeGate } = await import("../src/server.js");
+    const s = normalizeState({ accounts: { sybil: [] }, disabledProviders: PROVIDERS.filter((p) => p.id !== "sybil").map((p) => p.id) });
+    let state = s;
+    const core = await createFreeGate({ getState: () => state, setState: (n) => { state = n; } });
+    const id = await core.handleIpc("add-account", { providerId: "sybil", token: "sn4_user_key_123456", label: "My Sybil" });
+    assert.match(id, /^acc_[a-f0-9]{16}$/);
+    assert.equal(state.accounts.sybil[0].token, "sn4_user_key_123456");
+    assert.equal(state.accounts.sybil[0].label, "My Sybil");
+    const port = core.api().port;
+    const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + state.token },
+      body: JSON.stringify({ model: FIXED_MODEL, messages: [{ role: "user", content: "hi" }] }),
     });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.model, FIXED_MODEL);
+    assert.equal(body.choices[0].message.content, "ok");
+    assert.equal(calls.length, 1);
+    assert.equal(state.accounts.sybil[0].quotaRemaining, 4999988);
+    await core.stop();
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousDataDir === undefined) delete process.env.FREEGATE_DATA_DIR;
+    else process.env.FREEGATE_DATA_DIR = previousDataDir;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Sybil RPM header is never stored as quotaRemaining", async () => {
+  const { sendApiKeyRequest } = await import("../src/adapters.js");
+  const provider = PROVIDERS.find((p) => p.id === "sybil");
+  const account = createAccountRecord(provider, { token: "sn4_key" }, []);
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true, status: 200,
+    headers: new Map([["x-ratelimit-remaining", "9"], ["x-ratelimit-limit", "10"]]),
+    json: async () => ({ choices: [{ message: { content: "ok" } }] }),
+  });
+  try {
+    await sendApiKeyRequest(provider, account, { messages: [{ role: "user", content: "hi" }] });
+    assert.equal(account.quotaRemaining, null);
+    assert.equal((await import("../src/accounts.js")).describeAccount(account, provider).quotaRemaining, null);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test("Sybil loadState clears bogus quotaRemaining copied from RPM headers", async () => {
+  const previous = process.env.FREEGATE_DATA_DIR;
+  const dir = mkdtempSync(join(tmpdir(), "fg-sybil-quota-"));
+  process.env.FREEGATE_DATA_DIR = dir;
+  try {
+    writeFileSync(join(dir, "state.json"), JSON.stringify({
+      accounts: { sybil: [{ id: "s1", label: "up", token: "sn4_key", quotaRemaining: 9 }] },
+    }));
+    const { loadState } = await import("../src/state.js");
+    assert.equal(loadState().accounts.sybil[0].quotaRemaining ?? null, null);
   } finally {
     if (previous === undefined) delete process.env.FREEGATE_DATA_DIR;
     else process.env.FREEGATE_DATA_DIR = previous;
@@ -1257,19 +906,71 @@ test("Sybil bridge refreshes the grant once on hub 401 and classifies an expired
   }
 });
 
-test("legacy Sybil CLI OAuth file is removed and old key store is not read", async () => {
-  const previous = process.env.FREEGATE_DATA_DIR;
-  const dir = mkdtempSync(join(tmpdir(), "fg-sybil-legacy-"));
-  process.env.FREEGATE_DATA_DIR = dir;
+test("PaceGate concurrency slots are released even when a probe throws", async () => {
+  const gate = new PaceGate();
+  const provider = { id: "sybil", maxConcurrent: 2, ratePerMinute: 0 };
+  for (let i = 0; i < 4; i++) {
+    let release;
+    try {
+      release = await gate.acquire(provider, "acc_same");
+      if (i === 0) throw new Error("probe failed");
+    } catch {}
+    finally {
+      release?.();
+    }
+  }
+  assert.equal(gate.active.get("sybil::acc_same") || 0, 0);
+  const a = await gate.acquire(provider, "acc_same");
+  const b = await gate.acquire(provider, "acc_same");
+  assert.equal(gate.active.get("sybil::acc_same"), 2);
+  a();
+  b();
+});
+
+test("PaceGate acquire times out instead of hanging forever when slots are held", async () => {
+  const gate = new PaceGate();
+  const provider = { id: "sybil", maxConcurrent: 1, ratePerMinute: 0 };
+  const held = await gate.acquire(provider, "acc_busy");
+  await assert.rejects(() => gate.acquire(provider, "acc_busy", null, 120), /Timed out waiting/);
+  held();
+  const next = await gate.acquire(provider, "acc_busy");
+  next();
+});
+
+test("AbortSignal.timeout shim exists on bundled Node 16 runtime", async () => {
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../src/fetch-compat.cjs", import.meta.url), "utf8");
+  assert.match(src, /AbortSignal\.timeout = function/);
+});
+
+test("local pace-gate timeout never cools an account for an hour", () => {
+  const acc = { cooldownUntil: 0, failures: 0 };
+  const classified = classifyError({ status: 429, stage: "pace_gate", message: "Timed out waiting for a free request slot" });
+  assert.equal(classified.kind, "transient");
+  assert.equal(classified.cooldownMs, 0);
+  applyErrorToAccount(acc, classified);
+  assert.equal(acc.cooldownUntil, 0);
+});
+
+test("API-key adapter releases its concurrency slot after a successful non-stream call", async () => {
+  const { createApiKeyAdapter } = await import("../src/adapters.js");
+  const provider = { ...PROVIDERS.find((p) => p.id === "sybil"), ratePerMinute: 0 };
+  const state = normalizeState({ accounts: { sybil: [{ id: "s1", label: "S1", token: "sn4_key" }] } });
+  const gate = new PaceGate();
+  const adapter = createApiKeyAdapter(provider, { getState: () => state, saveState: () => {}, paceGate: gate });
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true, status: 200, headers: new Map(),
+    json: async () => ({ choices: [{ message: { content: "ok" } }] }),
+  });
   try {
-    writeFileSync(join(dir, "sybil-oauth.json"), JSON.stringify({ acc_1: { accessToken: "hub_legacy" } }));
-    assert.equal(removeLegacySybilOAuth(), true);
-    assert.equal(existsSync(join(dir, "sybil-oauth.json")), false);
-    assert.equal(loadSybilSessions().acc_1, undefined);
+    for (let i = 0; i < 5; i++) {
+      const res = await adapter.call({ messages: [{ role: "user", content: "hi" }] }, { accountId: "s1" });
+      assert.equal(res.body.choices[0].message.content, "ok");
+    }
+    assert.equal(gate.active.get("sybil::s1") || 0, 0);
   } finally {
-    if (previous === undefined) delete process.env.FREEGATE_DATA_DIR;
-    else process.env.FREEGATE_DATA_DIR = previous;
-    rmSync(dir, { recursive: true, force: true });
+    globalThis.fetch = previousFetch;
   }
 });
 

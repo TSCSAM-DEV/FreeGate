@@ -167,31 +167,6 @@ export function createPanelHandler({ getState, call, openPath, openExternal, dat
       return true;
     }
 
-    if (path === "/api/sybil-login/status" && method === "GET") {
-      // Public local-only endpoint for the login waiting tab. The random wait
-      // id is the capability; no panel token is exposed in that tab URL.
-      const id = String(url.searchParams.get("id") || "");
-      const page = url.searchParams.get("page") === "1";
-      try {
-        const data = await call("sybil-login-status", { id, page });
-        sendJson(res, 200, { ok: true, data });
-      } catch (e) {
-        sendJson(res, 200, { ok: false, error: redactString(e?.message || String(e), collectSecrets(state)) });
-      }
-      return true;
-    }
-
-    if (path === "/api/sybil-login/cancel" && method === "POST") {
-      const body = await readJson(req).catch(() => ({}));
-      try {
-        const data = await call("sybil-login-cancel", { id: body.id, reason: body.reason });
-        sendJson(res, 200, { ok: true, data });
-      } catch (e) {
-        sendJson(res, 200, { ok: false, error: redactString(e?.message || String(e), collectSecrets(state)) });
-      }
-      return true;
-    }
-
     if (path === "/api/session" && method === "POST") {
       const body = await readJson(req);
       const token = String(body.token || "").trim();

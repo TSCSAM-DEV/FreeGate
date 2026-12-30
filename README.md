@@ -47,9 +47,9 @@ FreeGate is a local OpenAI-compatible proxy with a bilingual web control panel. 
 - `src/providers.js` is the provider mapping table; editing it is the intended way to add or remove a provider.
 - `src/adapters.js` translates requests and responses for WorkBuddy and API-key providers.
 - `src/errors.js` classifies upstream errors, cooldowns and unlock times (including WorkBuddy `11140` restricted-service responses).
-- `src/sybil.js`, `src/sybil-session.js` and `src/sybil-browser-session.js` implement Sybil browser-session authentication, session storage and SSE translation.
+- `src/sybil.js` holds Sybil quota and cooldown helpers; Sybil uses the generic API-key adapter.
 - `src/state.js`, `src/usage.js`, `src/update.js`, `src/autostart.js`, `src/serial.js`, `src/logger.js`, `src/utils.js`, `src/server-port.js`, `src/workbuddy-test-scope.js` and `src/child-watchdog.cjs` provide local storage, usage counters, GitHub updates, autostart, serial queues, logging and runtime helpers.
-- `renderer/` contains the plain HTML/CSS/JS web panel: `index.html`, `login.html`, `sybil-login.html`, `app.js`, `i18n.js` and `style.css`.
+- `renderer/` contains the plain HTML/CSS/JS web panel: `index.html`, `login.html`, `app.js`, `i18n.js` and `style.css`.
 - `vendor/workbuddy-proxy/` is the vendored WorkBuddy-compatible proxy. Its `src/` protocol code is kept untouched and is spawned as a child process using the same bundled Node runtime.
 - `tests/core.test.mjs` contains the automated test suite.
 - `scripts/` contains the Linux package builder, Windows installer and portable builder, runtime downloader/checker, release script and Linux launcher.
@@ -63,7 +63,7 @@ FreeGate is a local OpenAI-compatible proxy with a bilingual web control panel. 
 | 1 | WorkBuddy | `deepseek-v4.1-flash` (free) then `deepseek-v4.1-flash-sg` (credits) | WorkBuddy plan credits | Browser login, multi-account |
 | 2 | MegaSeek | `deepseek-v4.1-flash` | 10 RPM; 100M tokens/day | API key, multi-account |
 | 3 | 100milionseek | `deepseek-v4.1-flash-free` | 5 RPM; 100M tokens one-time at signup | API key, multi-account |
-| 4 | Sybil (temporary) | `deepseek-ai/DeepSeek-V4.1-Flash-1214` | 12 RPM; 2 concurrent; temporary free window until 1 Jan 2027 | Signed-in browser session, multi-account |
+| 4 | Sybil (temporary) | `deepseek-ai/DeepSeek-V4.1-Flash-1214` | 12 RPM; 2 concurrent; temporary free window until 1 Jan 2027 | API key, multi-account |
 
 ### WorkBuddy
 
@@ -76,9 +76,7 @@ Other WorkBuddy accounts are isolated while a per-account test runs and are rest
 
 ### Sybil
 
-Sybil uses the signed-in web-chat browser session instead of an API key. After signing in at `https://sybil.com` in Chrome, Chromium, Brave, Edge or Firefox, the panel reads the `__Host-sybilx-session` cookie from the local browser profile, validates it at `https://sybil.com/api/account/me`, and stores it per account in `sybil-session.json` with `0600` permissions. Each request mints a short-lived grant from `https://sybil.com/api/inference/session` and calls `https://api.hub.sybil.com/hub/chat/completions` with `X-Session-ID`, so no Hub API key is created or used. Chromium cookies are decrypted with the OS-held key (libsecret on Linux, Keychain on macOS, DPAPI on Windows). If the browser is not signed in, FreeGate opens a local waiting page that launches `sybil.com/sign-in` and automatically imports the session after login. Closing the waiting page or the Sybil tab cancels the wait. A manual session-cookie dialog is shown only if opening that waiting page fails. A shared network daily token cap can still apply and is shown as a daily quota with its unlock time. The web-only tools `calculator`, `run_js` and `read_url` are not exposed.
-
-An adapter in `src/adapters.js` translates FreeGate's request and response shape to each provider's current interface. The upstream protocol logic of the vendored WorkBuddy adapter is untouched.
+Sybil uses an OpenAI-compatible API key from your Sybil Hub account. Sign in at `https://sybil.com`, open `https://sybil.com/keys`, create a key, then paste it into the FreeGate panel under Sybil. FreeGate sends requests as `Bearer <key>` to `https://api.hub.sybil.com/v1/chat/completions` with the `deepseek-ai/DeepSeek-V4.1-Flash-1214` model. Keys are stored only in this machine's `state.json` with `0600` permissions. A shared network daily token cap and a new-account API hold can still apply; the cooldown and unlock time are shown in the panel. Free until 1 Jan 2027; 12 RPM and 2 concurrent requests per account.
 
 ## Web panel
 
@@ -98,7 +96,6 @@ Mutable data lives in `~/.config/freegate` on Linux and `%APPDATA%\freegate` on 
 
 - `state.json` — local settings, local panel token, provider accounts and caches
 - `usage.json` — local usage counters
-- `sybil-session.json` — per-account Sybil browser sessions with `0600` permissions
 - `runtime/` — WorkBuddy runtime store and temporary recovery files
 
 Nothing is written under `/opt/freegate` or `Program Files` except the installed application files. The local server binds only to `127.0.0.1`. Panel actions require the local token, reject cross-origin requests and non-local Host headers, and mask account tokens and local tokens in panel responses. Logs are redacted for known secrets. Provider traffic uses outbound HTTPS only.

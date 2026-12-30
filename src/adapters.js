@@ -55,14 +55,18 @@ export function parseErrorBody(text, fallback) {
   const raw = String(text || "").trim();
   let message = raw || fallback;
   let code = 0;
+  let reason = "";
+  let metadata = null;
   try {
     const data = JSON.parse(raw);
     const source = data?.error && typeof data.error === "object" ? data.error : data;
     const candidate = source?.message || data?.msg || data?.message;
     if (candidate) message = String(candidate);
     code = Number(source?.code ?? data?.code) || 0;
+    reason = String(source?.metadata?.reason || data?.metadata?.reason || "");
+    metadata = source?.metadata || data?.metadata || null;
   } catch {}
-  return { message: String(message).slice(0, 400) || fallback, code };
+  return { message: String(message).slice(0, 400) || fallback, code, reason, metadata };
 }
 
 function spawnNode(args, env, log, cwd = ROOT) {
@@ -746,24 +750,55 @@ export function sendApiKeyRequest(provider, account, body, { stream = false, sig
     delete out.stream_options;
   }
   const run = async () => {
-    const res = await fetch(`${provider.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        Authorization: "Bearer " + String(account.token || "").trim(),
-      },
-      body: JSON.stringify(out),
-      signal: signal || AbortSignal.timeout(30000),
-    });
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(new Error("upstream timeout after 30s")), 30000);
+    timeout.unref?.();
+    const onAbort = () => controller.abort(signal?.reason);
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
+    const endpoint = /\/chat\/completions$/.test(provider.baseUrl)
+      ? provider.baseUrl
+      : `${provider.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+    let res;
+    try {
+      res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          Authorization: "Bearer " + String(account.token || "").trim(),
+        },
+        body: JSON.stringify(out),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      clearTimeout(timeout);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      if (controller.signal.aborted && !signal?.aborted) {
+        const e = new Error(`Connection to ${provider.baseUrl} timed out after 30s`);
+        e.status = 0;
+        e.stage = "network";
+        throw e;
+      }
+      throw err;
+    }
+    clearTimeout(timeout);
+    if (signal) signal.removeEventListener("abort", onAbort);
     if (!res.ok) {
       const text = await res.text().catch(() => "");
       const parsed = parseErrorBody(text, `${provider.label} HTTP ${res.status}`);
       const err = new Error(parsed.message);
       err.status = res.status;
       if (parsed.code) err.code = parsed.code;
+      err.reason = parsed.reason || "";
+      err.metadata = parsed.metadata || null;
       err.raw = text.slice(0, 2000);
       err.retryAfter = res.headers.get("retry-after") || "";
+      err.headers = res.headers;
+      err.rateLimitRemaining = res.headers.get("x-ratelimit-remaining");
+      err.rateLimitReset = res.headers.get("x-ratelimit-reset");
       err.stage = "upstream_response";
       err.url = provider.baseUrl;
       throw err;
@@ -802,21 +837,32 @@ export function createApiKeyAdapter(provider, { getState, saveState, paceGate })
         err.status = 401;
         throw err;
       }
-      const releaseConcurrent = await paceGate.acquire(provider, account.id, signal);
+      const releaseConcurrent = await paceGate.acquire(provider, account.id, signal, 10000);
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        releaseConcurrent();
+      };
       try {
         account.requests = (account.requests || 0) + 1;
         account.lastUsedAt = Date.now();
         saveState(getState());
         const res = await sendApiKeyRequest(provider, account, body, { stream, signal });
-        const remaining = res.headers.get("x-ratelimit-remaining") || res.headers.get("x-quota-remaining");
-        if (remaining !== null && Number.isFinite(Number(remaining))) {
-          account.quotaRemaining = Number(remaining);
+        // x-ratelimit-remaining is the rolling per-minute request budget,
+        // not the token quota. Never mix the two into quotaRemaining.
+        if (provider.id !== "sybil") {
+          const remaining = res.headers.get("x-ratelimit-remaining") || res.headers.get("x-quota-remaining");
+          if (remaining !== null && Number.isFinite(Number(remaining))) {
+            account.quotaRemaining = Number(remaining);
+          }
         }
         if (!stream) {
           const data = await res.json();
           account.lastError = "";
           account.lastStatus = "ok";
           saveState(getState());
+          release();
           return { body: { ...data, model: FIXED_MODEL }, accountId: account.id, retryAfter: "" };
         }
         return {
@@ -828,12 +874,12 @@ export function createApiKeyAdapter(provider, { getState, saveState, paceGate })
             try {
               return await pipeSse(res.body, clientRes, { model: FIXED_MODEL, signal, onFirstByte, onUsage });
             } finally {
-              releaseConcurrent();
+              release();
             }
           },
         };
       } catch (err) {
-        releaseConcurrent();
+        release();
         throw err;
       }
     },

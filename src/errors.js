@@ -57,7 +57,15 @@ export function classifyError(err, { provider = null, sessionProvider = false } 
   const code = String(err?.code || "").toLowerCase();
   const numericCode = Number(err?.code) || 0;
   const headers = err?.headers || null;
-  const unlockAt = parseUnlockTime(text, headers);
+  let unlockAt = parseUnlockTime(text, headers);
+  // Sybil's x-ratelimit-reset is a 60s request-window reset (ms epoch), not
+  // the 24h token budget: use it only for short RPM 429s with no body unlock.
+  if (!unlockAt && headers?.get?.("x-ratelimit-reset")) {
+    const reset = Number(headers.get("x-ratelimit-reset"));
+    if (Number.isFinite(reset) && reset > Date.now() && reset < Date.now() + 120000) {
+      unlockAt = reset;
+    }
+  }
 
   // WorkBuddy service restriction (403 code 11140). It is account-level, not
   // a bad credential, and signing in again does not lift it.
@@ -75,7 +83,7 @@ export function classifyError(err, { provider = null, sessionProvider = false } 
   if (isHold && (status === 429 || status === 403)) {
     return { kind: "new_account_hold", status, unlockAt, reason: "API hold" + (unlockAt ? " until " + formatUntil(unlockAt) : ""), message: text, cooldownMs: 0 };
   }
-  const isOAuth = sessionProvider || provider?.auth === "browser-session";
+  const isOAuth = sessionProvider;
   const sessionExpired = /session ended|sign in again|signed.out|session expired|needs re-login|sign in to continue/i.test(lower)
     || (isOAuth && status === 401);
   if (sessionExpired && !/invalid api key|invalid_api_key|invalid credential|provide a valid/i.test(lower)) {
@@ -86,6 +94,12 @@ export function classifyError(err, { provider = null, sessionProvider = false } 
   }
   if (status === 400 || status === 404 || status === 405 || status === 413 || /model not found|does not exist|invalid request|context window/i.test(lower)) {
     return { kind: "config_error", status, unlockAt: 0, reason: "Configuration error", message: text, cooldownMs: 0 };
+  }
+  // A local pace-gate timeout is not an upstream quota rejection: do not put
+  // the account into a 1-hour cooldown for it, or failover runs out of healthy
+  // accounts while the real upstream is still available.
+  if (err?.stage === "pace_gate") {
+    return { kind: "transient", status, unlockAt: 0, reason: "Busy local queue", message: text, cooldownMs: 0 };
   }
   if (status === 429 || /quota|rate.?limit|too many requests|insufficient|exhausted|request.?limit|per.?minute|free.?usage.?limit|daily.?limit|free_tier_daily_tokens|free_tier_rate_limit|free_tier_concurrency|free_tier_capacity_new_accounts|余额不足|配额|限流/i.test(lower + " " + metadataReason)) {
     const daily = /free_tier_daily_tokens|daily|5m input tokens|budget frees up|network share/i.test(lower + " " + metadataReason);
@@ -148,7 +162,7 @@ if (result.kind === "rate_limited" || result.kind === "new_account_hold" || resu
   } else if (result.kind === "auth_error") {
     account.cooldownUntil = 0;
   } else if (result.kind === "transient") {
-    account.cooldownUntil = now + (result.cooldownMs || 30 * 1000);
+    account.cooldownUntil = result.cooldownMs === 0 ? 0 : now + (result.cooldownMs || 30 * 1000);
   } else {
     account.cooldownUntil = 0;
   }

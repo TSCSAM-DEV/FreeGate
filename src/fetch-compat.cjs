@@ -19,6 +19,20 @@ if (fetchGlobals.some((key) => typeof globalThis[key] !== "function")) {
     if (!globalThis[key] && undici[key]) globalThis[key] = undici[key];
   }
 }
+// Node 16 has global AbortController but no AbortSignal.timeout; undici's
+// fetch rejects immediately when passed one, so provide the standard helper.
+if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout !== "function") {
+  AbortSignal.timeout = function timeout(ms) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("The operation timed out")), ms);
+    timer.unref?.();
+    const signal = controller.signal;
+    if (typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+    }
+    return signal;
+  };
+}
 
 if (typeof AbortSignal !== "undefined" && typeof AbortSignal.any !== "function") {
   AbortSignal.any = function any(signals) {

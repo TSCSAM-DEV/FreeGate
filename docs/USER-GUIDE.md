@@ -49,9 +49,9 @@ Open the Providers tab in the panel:
 
 1. WorkBuddy: click "Add WorkBuddy Account (Browser Login)" and finish sign-in in the browser.
 2. MegaSeek and 100milionseek: add an API key from the provider site once.
-3. Sybil (temporary): click "Add Sybil Account from Browser". If the browser is already signed in at `sybil.com`, the session is read automatically. Otherwise FreeGate opens a local waiting tab that launches `sybil.com/sign-in`; after sign-in the session is imported automatically. Closing the waiting tab or the Sybil sign-in tab cancels the wait.
+3. Sybil (temporary): sign in at `https://sybil.com`, open `https://sybil.com/keys`, create an API key, then click "Add API Key" in FreeGate and paste the key. A new free key can take a few minutes to start working.
 
-Sybil uses the same web-chat session as the browser, not an API key, so the new-account API hold does not apply. It is free until 1 Jan 2027 with 2 concurrent requests per account; a shared network daily token cap may still apply and shows a daily-quota unlock time. Each account's session is stored locally; if it expires, the account shows a needs re-login state with a reconnect button.
+Sybil uses an OpenAI-compatible API key from `https://sybil.com/keys`. It is free until 1 Jan 2027 with 2 concurrent requests per account; a new-account API hold or a shared network daily token cap may still apply and shows a cooldown/unlock time. Each key is stored only on this device and can be replaced or removed from the panel.
 
 Failover is automatic and sticky; no random/round-robin rotation. The current provider is shown at the bottom of the sidebar.
 

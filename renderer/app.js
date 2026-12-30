@@ -342,7 +342,6 @@ function accountTable(p, opts = {}) {
     <thead><tr>
       <th>${L("api.label")}</th>
       ${opts.showKeys ? `<th>${L("api.masked")}</th>` : ""}
-      ${opts.showSession ? `<th>${L("sybil.session")}</th>` : ""}
       <th>${L("logs.level")}</th>
       ${opts.showPacing ? `<th>${L("api.rpm")}</th>` : ""}
       ${opts.showCredits ? `<th>${L("oauth.credits")}</th>` : ""}
@@ -353,10 +352,6 @@ function accountTable(p, opts = {}) {
     ${accounts.map((a) => `<tr>
       <td><strong>${esc(a.label)}</strong><div class="muted mono" dir="ltr">${esc(a.id)}</div></td>
       ${opts.showKeys ? `<td>${mono(a.keyMasked || (a.token ? a.token.slice(0, 6) + "••••" + a.token.slice(-4) : "—"))}</td>` : ""}
-      ${opts.showSession ? `<td><div class="row">${a.needsRelogin || !a.oauth
-        ? `<button class="btn small" data-sybil-relogin="${a.id}" data-busy-key="${actionKey("sybil-relogin", a.id)}">${L("sybil.relogin")}</button>`
-        : `<span class="pill ok">${L("sybil.signedIn")}</span>${a.sessionBrowser ? `<span class="muted small-text">${esc(a.sessionBrowser)}</span>` : ""}`}
-        <button class="btn small" data-sybil-signout="${a.id}" data-busy-key="${actionKey("sybil-signout", a.id)}">${L("sybil.signOut")}</button></div></td>` : ""}
       <td>${statePill(a.state)}${a.errorReason && a.state !== "restricted" ? `<div class="muted small-text">${esc(a.errorReason)}</div>` : ""}${a.cooldownUntil ? `<div class="chain-countdown mono" data-until="${a.cooldownUntil}">${countdown(a.cooldownUntil)}</div>` : ""}${a.activeModel ? `<div class="muted small-text">${esc(L("providers.activeModel"))}: <code class="mono" dir="ltr">${esc(a.activeModel)}</code></div>` : ""}${Array.isArray(a.out) && a.out.length ? `<div class="muted small-text mono" dir="ltr">${esc(a.out.map((o) => `${o.model}${o.until ? " until " + new Date(o.until).toLocaleTimeString() : ""}`).join(" · "))}</div>` : ""}</td>
       ${opts.showPacing ? `<td class="mono">${p.ratePerMinute || "—"} RPM</td>` : ""}
       ${opts.showCredits ? `<td class="mono">${a.creditAvailable != null ? `${a.creditAvailable} / ${a.creditTotal ?? a.creditAvailable}` : (a.credits != null ? `${a.credits}${a.creditTotal ? " / " + a.creditTotal : ""}` : "—")}${a.plan ? ` <span class="muted">${esc(a.plan)}</span>` : ""}</td>` : ""}
@@ -416,21 +411,6 @@ function managerHtml(p) {
           <button class="btn small" data-restart-adapter="${p.id}" data-busy-key="${actionKey("restart", p.id)}">${L("oauth.restart")}</button>
           <span class="muted mono small-text" id="wb-login-note"></span>
         </div>
-      </div>`;
-  }
-
-  if (p.uiManager === "oauth-token-multi-account") {
-    return `
-      <div class="manager-section">
-        <div class="card-head">
-          <h3>${L("sybil.title")}</h3>
-          <div class="row">
-            ${p.site ? `<button class="btn small" data-open="${p.site}">${L("api.openSite")}</button>` : ""}
-            <button class="btn primary small" data-sybil-add="1" data-busy-key="${actionKey("sybil-add", p.id)}">${L("sybil.add")}</button>
-          </div>
-        </div>
-        <p class="muted small-text">${L("sybil.importHint")}</p>
-        ${accountTable(p, { showPacing: true, showSession: true })}
       </div>`;
   }
 
@@ -643,148 +623,6 @@ function bindProviderEvents() {
     b.addEventListener("click", () => showAddKeyModal(b.dataset.addKey));
   });
 
-  function waitForSybilLogin(waitId) {
-    toast(L("sybil.waitingBrowser"));
-    return new Promise((resolve) => {
-      let stopped = false;
-      let timer = null;
-      const deadline = Date.now() + 6 * 60 * 1000;
-      const finish = () => {
-        if (stopped) return;
-        stopped = true;
-        if (timer) clearTimeout(timer);
-        resolve();
-      };
-      const poll = async () => {
-        if (stopped) return;
-        if (Date.now() > deadline) {
-          toast(L("sybil.loginTimeout"));
-          finish();
-          return;
-        }
-        let st;
-        try {
-          st = await call("sybil-login-status", { id: waitId }, { quiet: true });
-        } catch {
-          if (!stopped) timer = setTimeout(poll, 1500);
-          return;
-        }
-        if (stopped) return;
-        if (st?.status === "done") {
-          toast(L("sybil.imported") + (st.label ? " — " + st.label : ""));
-          await refresh();
-          finish();
-        } else if (st?.status === "cancelled" || st?.status === "expired") {
-          if (st.reason === "already_added") toast(L("sybil.duplicate") + (st.label ? " — " + st.label : ""));
-          else toast(st.reason === "timeout" ? L("sybil.loginTimeout") : L("sybil.loginCancelled"));
-          finish();
-        } else {
-          timer = setTimeout(poll, 1500);
-        }
-      };
-      poll().catch(() => {
-        if (!stopped) timer = setTimeout(poll, 1500);
-      });
-    });
-  }
-
-  async function sybilImportFlow(accountId) {
-    const key = actionKey("sybil-relogin", accountId);
-    if (state.busy.has(key)) return;
-    setBusy(key, true);
-    try {
-      try {
-        const res = await call("sybil-import", { accountId });
-        toast(L("sybil.imported") + (res?.label ? " — " + res.label : ""));
-        await refresh();
-        return;
-      } catch (autoErr) {
-        if (/already added/i.test(autoErr?.message || "") || /account not found/i.test(autoErr?.message || "")) {
-          await refresh();
-          return;
-        }
-        // Not signed in in the browser: open the waiting tab that launches
-        // sybil.com. The session is imported automatically after login, and the
-        // wait stops if the user closes the Sybil tab or the waiting tab.
-        let started;
-        try {
-          started = await call("sybil-login-open", { accountId });
-        } catch (openErr) {
-          toastError(openErr);
-          showSybilCookieModal(accountId, openErr.message);
-          return;
-        }
-        await waitForSybilLogin(started.id);
-      }
-    } finally {
-      setBusy(key, false);
-    }
-  }
-  function showSybilCookieModal(accountId, reason = "") {
-    openModal(L("sybil.importManual"), `
-      <div class="field-list">
-        ${reason ? `<p class="muted small-text" style="color:var(--danger)">${esc(reason)}</p>` : ""}
-        <p class="muted small-text">${L("sybil.cookieHint")}</p>
-        <label class="field-label">${L("sybil.cookieLabel")}</label>
-        <input type="password" id="m-cookie" class="mono" dir="ltr" placeholder="${"__Host-sybilx-session=..."}" autocomplete="off" spellcheck="false">
-      </div>`,
-      `<button class="btn" id="modal-cancel">${L("common.cancel")}</button><button class="btn primary" id="modal-save">${L("common.save")}</button>`);
-    $("modal-cancel").onclick = closeModal;
-    let saving = false;
-    $("modal-save").onclick = async () => {
-      if (saving) return;
-      const cookie = $("m-cookie").value.trim();
-      if (!cookie) return toast(L("sybil.cookieLabel") + " " + L("common.required"));
-      const btn = $("modal-save");
-      saving = true;
-      if (btn) btn.disabled = true;
-      try {
-        const res = await call("sybil-import", { accountId, cookie });
-        closeModal();
-        toast(L("sybil.imported") + (res?.label ? " — " + res.label : ""));
-        await refresh();
-      } catch (err) {
-        toastError(err);
-      } finally {
-        saving = false;
-        const current = $("modal-save");
-        if (current) current.disabled = false;
-      }
-    };
-  }
-  providerDetail.querySelectorAll("[data-sybil-add]").forEach((b) => {
-    b.addEventListener("click", async () => {
-      const key = actionKey("sybil-add", p?.id || state.selectedProvider || "");
-      if (state.busy.has(key)) return;
-      setBusy(key, true);
-      try {
-        // The account is created only after a real browser session exists; if
-        // the browser is not signed in, the waiting tab handles login first.
-        const res = await call("sybil-add");
-        if (res?.done) {
-          toast(L("sybil.imported") + (res.label ? " — " + res.label : ""));
-          await refresh();
-        } else if (res?.pending) {
-          await waitForSybilLogin(res.id);
-        }
-      } catch (err) {
-        toastError(err);
-      } finally {
-        setBusy(key, false);
-      }
-    });
-  });
-  providerDetail.querySelectorAll("[data-sybil-relogin]").forEach((b) => {
-    b.addEventListener("click", () => sybilImportFlow(b.dataset.sybilRelogin));
-  });
-  providerDetail.querySelectorAll("[data-sybil-signout]").forEach((b) => {
-    b.addEventListener("click", async () => {
-      const key = actionKey("sybil-signout", b.dataset.sybilSignout);
-      await runGuarded(key, async () => {
-        await call("sybil-sign-out", { accountId: b.dataset.sybilSignout });
-      });
-    });
-  });
   const wb = providerDetail.querySelector("[data-wb-login]");
   if (wb) wb.addEventListener("click", async () => {
     const key = actionKey("wb-login", p?.id || "workbuddy");
@@ -828,13 +666,15 @@ function bindProviderEvents() {
 }
 
 function showAddKeyModal(providerId) {
+  const isSybil = providerId === "sybil";
   openModal(L("api.add"), `
+    ${isSybil ? `<p class="muted small-text">${L("sybil.keyHint")}</p>` : ""}
     <div class="field-list">
       <label class="field-label">${L("api.label")}</label>
       <input type="text" id="m-label" placeholder="Account 1" dir="auto">
       <label class="field-label">${L("api.key")}</label>
       <div class="key-input-row">
-        <input type="password" id="m-key" class="mono" dir="ltr" placeholder="sk-..." autocomplete="off" spellcheck="false">
+        <input type="password" id="m-key" class="mono" dir="ltr" placeholder="${isSybil ? "sn4_..." : "sk-..."}" autocomplete="off" spellcheck="false">
         <button class="icon-btn key-eye" id="m-key-eye" type="button" title="${L("api.showKey")}" aria-label="${L("api.showKey")}">${eyeIcon(false)}</button>
       </div>
     </div>`,

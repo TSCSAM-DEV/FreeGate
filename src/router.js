@@ -128,7 +128,6 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
     const rawAccounts = getState().accounts?.[provider.id] || [];
     const rawById = new Map(rawAccounts.map((a) => [a.id, a]));
     const tokenOf = (a) => {
-      if (provider.auth === "browser-session") return rawById.get(a.id)?.oauth ? "[session]" : "";
       if (a.token !== undefined) return a.token;
       return rawById.get(a.id)?.token || "";
     };
@@ -240,7 +239,7 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
   // non-cooling accounts in their declared order. Never round-robin.
   function accountOrder(provider) {
     const list = (getState().accounts?.[provider.id] || [])
-      .filter((a) => a.enabled !== false && !a.needsRelogin && (provider.auth === "browser-session" ? Boolean(a.oauth) : Boolean(a.token)))
+      .filter((a) => a.enabled !== false && !a.needsRelogin && Boolean(a.token))
       .map((a, idx) => ({ a, idx }));
     list.sort((x, y) => {
       const cx = isCooling(x.a) ? 1 : 0;
@@ -260,7 +259,7 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
     if (!acc) return;
     const provider = PROVIDERS.find((p) => p.id === providerId) || null;
     const withHeaders = err && typeof err === "object"
-      ? { status: err.status, code: err.code, reason: err.reason, metadata: err.metadata, message: String(err.message || err), headers: err.headers || headers }
+      ? { status: err.status, code: err.code, reason: err.reason, metadata: err.metadata, stage: err.stage, message: String(err.message || err), headers: err.headers || headers }
       : { message: String(err), headers };
     const result = classifyError(withHeaders, { provider });
     if (!limited && result.kind === "transient" && !(Number(err?.status) >= 500 || Number(err?.status) === 408 || !Number(err?.status))) {
@@ -400,9 +399,7 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
       const adapter = adapters.get(provider.id);
       if (!adapter) continue;
       const cap = Math.min(provider.maxOutput, limits.maxOutput);
-      const accounts = (provider.uiManager === "api-key-multi-account" || provider.uiManager === "oauth-token-multi-account")
-        ? accountOrder(provider)
-        : [null];
+      const accounts = provider.uiManager === "api-key-multi-account" ? accountOrder(provider) : [null];
       // A provider may expose an ordered model list (WorkBuddy: the free
       // deepseek-v4.1-flash first, then the credit-charging -sg model). Try
       // every model in order for every account; a model-level limit moves to
