@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { APP_CONTEXT, APP_MAX_OUTPUT, FIXED_MODEL, PROVIDERS, sharedLimits } from "../src/providers.js";
@@ -17,7 +17,7 @@ import { createLogger } from "../src/logger.js";
 import { PaceGate, testAccount } from "../src/accounts.js";
 import { createUsageTracker, extractUsage, normalizeUsage, usageSnapshot } from "../src/usage.js";
 import { accountTestModelChain, createAccountRecord } from "../src/server.js";
-import { parseErrorBody } from "../src/adapters.js";
+import { ensureRuntimeTree, parseErrorBody, workbuddyChildEnv } from "../src/adapters.js";
 import { sybilCooldownUntil, recordSybilInputTokens, sybilInputUsed } from "../src/sybil.js";
 import { classifyError, applyErrorToAccount, parseUnlockTime, reasonLabel } from "../src/errors.js";
 import { purgeLegacySybilSessions } from "../src/state.js";
@@ -66,13 +66,13 @@ test("panel dictionaries have matching keys, English is the default and language
   const ctx = { window: {} };
   vm.runInNewContext(readFileSync(new URL("../renderer/i18n.js", import.meta.url), "utf8"), ctx);
   const i18n = ctx.window.FreeGateI18n;
-  assert.deepEqual(Object.keys(i18n.DICT.en).sort(), Object.keys(i18n.DICT.fa).sort());
+  assert.equal(i18n.DICT.fa, undefined);
   assert.equal(i18n.t("nav.dashboard"), "Dashboard");
   i18n.setLanguage("fa");
-  assert.equal(i18n.t("nav.dashboard"), "داشبورد");
+  assert.equal(i18n.t("nav.dashboard"), "Dashboard");
   i18n.setLanguage("en");
   assert.equal(normalizeState({}).language, "en");
-  assert.equal(normalizeState({ language: "fa" }).language, "fa");
+  assert.equal(normalizeState({ language: "fa" }).language, "en");
   assert.equal(normalizeState({ language: "other" }).language, "en");
 });
 
@@ -351,7 +351,7 @@ test("mapping table is the only source of providers and global context is 195000
   assert.equal(APP_MAX_OUTPUT, 32000);
   assert.deepEqual(sharedLimits(), { context: 195000, maxOutput: 32000 });
   assert.equal(FIXED_MODEL, "deepseek-v4.1-flash");
-  assert.deepEqual(PROVIDERS.map((p) => p.priority), [1, 2, 3, 4]);
+  assert.deepEqual(PROVIDERS.map((p) => p.priority), [1, 2, 3, 4, 5]);
   assert.equal(PROVIDERS.some((p) => p.id === "sandbase"), false);
   assert.equal(PROVIDERS.find((p) => p.id === "megaseek")?.ratePerMinute, 10);
   assert.equal(PROVIDERS.find((p) => p.id === "100milionseek")?.ratePerMinute, 5);
@@ -401,8 +401,9 @@ test("panel handler enforces auth, origin, host, and hides secrets in sanitized 
   const { createPanelHandler, sanitizeForPanel } = await import("../src/panel.js");
   const state = { token: "fg-super-secret-local-token-123", accounts: { megaseek: [{ id: "a1", label: "M", token: "sk-secret-key-value-123456", lastError: "error sk-secret-key-value-123456" }] }, logs: [{ message: "used fg-super-secret-local-token-123" }] };
   const clean = sanitizeForPanel({ token: state.token, providers: [{ id: "megaseek", accounts: [{ id: "a1", token: "sk-secret-key-value-123456", lastError: "sk-secret-key-value-123456" }] }], logs: state.logs }, state);
-  assert.notEqual(clean.token, state.token);
-  assert.match(clean.token, /fg-s/);
+  assert.equal(clean.token, state.token);
+  assert.match(clean.tokenMasked, /fg-s/);
+  assert.match(clean.tokenMasked, /••/);
   assert.equal(clean.providers[0].accounts[0].token, undefined);
   assert.match(clean.providers[0].accounts[0].keyMasked, /••/);
   assert.equal(clean.providers[0].accounts[0].lastError.includes("sk-secret-key-value-123456"), false);
@@ -457,6 +458,42 @@ test("update asset selection now covers simplified Windows and Linux artifacts",
   ];
   assert.equal(pickAssetFor(assets, "win32", "x64", "10.0.22631").browser_download_url, "win-setup");
   assert.equal(pickAssetFor(assets, "linux", "x64").browser_download_url, "linux-deb");
+});
+
+test("Windows WorkBuddy store migrates legacy user-profile accounts into persistent AppData", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fg-wb-migrate-"));
+  try {
+    const root = join(dir, "AppData", "freegate");
+    const home = join(dir, "Users", "test");
+    const legacy = join(home, ".workbuddy-proxy", "store.json");
+    mkdirSync(join(root, "runtime", "workbuddy-proxy", ".workbuddy-proxy"), { recursive: true });
+    mkdirSync(join(home, ".workbuddy-proxy"), { recursive: true });
+    const original = { version: 2, apiKey: "wb-test-key", accounts: [{ id: "old-account" }], primaryId: "old-account", chargeMode: "prefer" };
+    writeFileSync(legacy, JSON.stringify(original));
+    const blank = { version: 2, apiKey: "", accounts: [], primaryId: "", chargeMode: "prefer" };
+    writeFileSync(join(root, "runtime", "workbuddy-proxy", ".workbuddy-proxy", "store.json"), JSON.stringify(blank));
+
+    const tree = ensureRuntimeTree({ root, platform: "win32", userHome: home });
+    assert.deepEqual(JSON.parse(readFileSync(tree.store, "utf8")), original);
+    assert.equal(existsSync(legacy), true);
+
+    const newer = { version: 2, apiKey: "new-key", accounts: [{ id: "new-account" }], primaryId: "new-account", chargeMode: "prefer" };
+    writeFileSync(tree.store, JSON.stringify(newer));
+    ensureRuntimeTree({ root, platform: "win32", userHome: home });
+    assert.deepEqual(JSON.parse(readFileSync(tree.store, "utf8")), newer);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("WorkBuddy child stores persistent data under FreeGate AppData on Windows", () => {
+  const win = workbuddyChildEnv(3456, "C:\\Users\\test\\AppData\\Roaming\\freegate\\runtime\\workbuddy-proxy", { platform: "win32", parentPid: 123 });
+  assert.equal(win.HOME, win.USERPROFILE);
+  assert.equal(win.USERPROFILE, "C:\\Users\\test\\AppData\\Roaming\\freegate\\runtime\\workbuddy-proxy");
+  assert.equal(win.FREEGATE_PARENT_PID, "123");
+  const linux = workbuddyChildEnv(3456, "/home/test/.config/freegate/runtime/workbuddy-proxy", { platform: "linux", parentPid: 123 });
+  assert.equal(linux.HOME, "/home/test/.config/freegate/runtime/workbuddy-proxy");
+  assert.equal(Object.hasOwn(linux, "USERPROFILE"), false);
 });
 
 test("Debian runtime dependency supports Ubuntu 18 and t64 releases", () => {
@@ -581,7 +618,7 @@ test("account fallback stays on same provider first and logs the account", async
   assert.ok(log.entries.some((e) => ((e.provider || "").includes("حساب ۱") || (e.account || "").includes("حساب ۱")) && e.failed));
 });
 
-test("when every provider is unavailable the harness receives a clear Persian error", async () => {
+test("when every provider is unavailable the harness receives a clear error", async () => {
   const state = makeState();
   const adapters = makeAdapters(() => {
     const e = new Error("unauthorized");
@@ -612,16 +649,49 @@ test("tool requests filter by capability from the mapping table", async () => {
   assert.equal(called[0], PROVIDERS.find((p) => p.toolCalling).id);
 });
 
-test("GET /v1/models returns only the fixed model with global 195000 context", async () => {
+test("GET /v1/models returns the fixed model and exposed QwenWork model catalog", async () => {
   const router = createRouter({ adapters: new Map(), getState: makeState, saveState: () => {}, paceGate: new PaceGate(), log: createLogger() });
   const res = fakeRes();
   await router.handleModels({ method: "GET" }, res);
   assert.equal(res.statusCode, 200);
   const data = JSON.parse(res.payload);
-  assert.equal(data.data.length, 1);
   assert.equal(data.data[0].id, FIXED_MODEL);
   assert.equal(data.data[0].context_window, 195000);
   assert.equal(data.data[0].max_output_tokens, 32000);
+  const qwen = data.data.filter((m) => m.owned_by === "qwenwork").map((m) => m.id);
+  assert.ok(qwen.includes("qwen4-max"));
+  assert.ok(qwen.includes("qwen3.8-max"));
+  assert.ok(qwen.includes("qwen3.8-flash"));
+  assert.ok(qwen.includes("minimax-m4"));
+  assert.ok(qwen.includes("deepseek-flash"));
+  assert.ok(qwen.includes("glm-5.3"));
+  assert.ok(qwen.includes("glm-5.3-flash"));
+  assert.ok(qwen.includes("kimi-k3.1-pro"));
+  assert.ok(qwen.includes("minimax-m3.1-flash"));
+  assert.ok(qwen.includes("gpt-6.1-sol"));
+  assert.equal(data.data.length, 1 + qwen.length);
+});
+
+test("explicit QwenWork model routes directly and echoes the requested model", async () => {
+  const state = makeState();
+  state.accounts.qwenwork = [{ id: "q1", label: "Q", token: "t", enabled: true, quotaRemaining: 100, exceeded: false }];
+  const calls = [];
+  const adapters = makeAdapters((p, body, opts) => {
+    calls.push({ providerId: p.id, model: body.model, responseModel: opts.responseModel });
+    return { body: { model: body.model, choices: [{ message: { content: "ok" } }] }, servedModel: body.model };
+  });
+  const router = createRouter({ adapters, getState: () => state, saveState: () => {}, paceGate: new PaceGate(), log: createLogger() });
+  const res = fakeRes();
+  await router.handleChat(fakeReq({ model: "qwen4-max", messages: [{ role: "user", content: "hi" }] }), res);
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(calls, [{ providerId: "qwenwork", model: "qwen4-max", responseModel: "qwen4-max" }]);
+  assert.equal(JSON.parse(res.payload).model, "qwen4-max");
+
+  calls.length = 0;
+  const aliasRes = fakeRes();
+  await router.handleChat(fakeReq({ model: "standard", messages: [{ role: "user", content: "hi" }] }), aliasRes);
+  assert.deepEqual(calls, [{ providerId: "qwenwork", model: "qwen3.8-flash", responseModel: "standard" }]);
+  assert.equal(JSON.parse(aliasRes.payload).model, "standard");
 });
 
 test("PaceGate spaces requests by the provider's per-minute cap", async () => {
@@ -709,6 +779,13 @@ test("error classifier distinguishes holds, quotas, auth, config, transient and 
   assert.equal(acc.cooldownUntil, 0);
   assert.equal(reasonLabel(acc), "Needs re-login");
   assert.equal(classifyError({ status: 401, message: "Invalid API key" }, { provider: PROVIDERS.find((p) => p.id === "sybil") }).kind, "auth_error");
+  const refreshExpired = classifyError({
+    status: 400,
+    code: "INVALID_REFRESH_TOKEN",
+    message: "refresh token is invalid",
+  }, { provider: PROVIDERS.find((p) => p.id === "qwenwork") });
+  assert.equal(refreshExpired.kind, "needs_relogin");
+  assert.equal(reasonLabel(refreshExpired), "Needs re-login");
   const restricted = classifyError({
     status: 403,
     code: 11140,
@@ -733,6 +810,19 @@ test("error classifier parses Retry-After headers and uses generic cooldown only
   assert.equal(noTime.kind, "rate_limited");
   assert.equal(noTime.unlockAt, 0);
   assert.equal(noTime.cooldownMs, 3600000);
+  const insufficient = classifyError({
+    status: 429,
+    code: "balance_insufficient",
+    message: "QwenWork balance_insufficient: insufficient balance",
+  }, { provider: PROVIDERS.find((p) => p.id === "qwenwork") });
+  assert.equal(insufficient.kind, "rate_limited");
+  assert.equal(insufficient.reason, "Insufficient credits");
+  assert.equal(reasonLabel(insufficient), "Insufficient credits");
+  assert.equal(insufficient.cooldownMs, 3600000);
+  const insufficientAcc = {};
+  applyErrorToAccount(insufficientAcc, insufficient, now);
+  assert.equal(insufficientAcc.errorReason, "Insufficient credits");
+  assert.ok(insufficientAcc.cooldownUntil > now);
 });
 
 test("legacy browser-session Sybil rows are purged while API-key rows survive", () => {
@@ -903,6 +993,32 @@ test("Sybil loadState clears bogus quotaRemaining copied from RPM headers", asyn
     if (previous === undefined) delete process.env.FREEGATE_DATA_DIR;
     else process.env.FREEGATE_DATA_DIR = previous;
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("running core keeps its captured state directory when the environment changes", async () => {
+  const previous = process.env.FREEGATE_DATA_DIR;
+  const dirA = mkdtempSync(join(tmpdir(), "fg-capture-a-"));
+  const dirB = mkdtempSync(join(tmpdir(), "fg-capture-b-"));
+  process.env.FREEGATE_DATA_DIR = dirA;
+  let core = null;
+  try {
+    const { createFreeGate } = await import("../src/server.js");
+    let live = normalizeState({
+      port: 6400 + Math.floor(Math.random() * 80),
+      disabledProviders: PROVIDERS.map((p) => p.id),
+    });
+    core = await createFreeGate({ getState: () => live, setState: (next) => { live = next; } });
+    process.env.FREEGATE_DATA_DIR = dirB;
+    await core.handleIpc("set-preferences", { language: "fa" });
+    assert.equal(existsSync(join(dirA, "state.json")), true);
+    assert.equal(existsSync(join(dirB, "state.json")), false);
+  } finally {
+    try { await core?.stop(); } catch {}
+    if (previous === undefined) delete process.env.FREEGATE_DATA_DIR;
+    else process.env.FREEGATE_DATA_DIR = previous;
+    rmSync(dirA, { recursive: true, force: true });
+    rmSync(dirB, { recursive: true, force: true });
   }
 });
 

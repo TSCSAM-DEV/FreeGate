@@ -91,8 +91,8 @@ Architecture: amd64
 Installed-Size: ${installedSize}
 Maintainer: TSCSAM <TSCSAM-DEV@users.noreply.github.com>
 Description: Local OpenAI-compatible proxy with a local web panel.
- Bundles its own Node.js runtime and serves the proxy and Persian RTL panel
- on 127.0.0.1 with English and Persian web panel. No Electron, no desktop window.
+ Bundles its own Node.js runtime and serves the proxy and English web panel
+ on 127.0.0.1. No Electron, no desktop window.
 `);
 
 writeFileSync(join(PKG, "DEBIAN", "postinst"), `#!/bin/sh

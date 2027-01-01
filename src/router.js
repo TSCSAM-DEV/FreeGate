@@ -20,6 +20,40 @@ import {
 
 const ALL_DOWN = "All providers are temporarily unavailable. Please try again shortly.";
 
+function catalogModel(provider, value) {
+  const wanted = String(value || "").trim().toLowerCase();
+  if (!wanted) return null;
+  for (const m of Array.isArray(provider?.modelCatalog) ? provider.modelCatalog : []) {
+    const keys = [m.id, m.name, ...(Array.isArray(m.aliases) ? m.aliases : [])]
+      .filter(Boolean)
+      .map((x) => String(x).toLowerCase());
+    if (keys.includes(wanted)) return m;
+  }
+  return null;
+}
+
+// Resolve a requested model to a specific provider catalog entry. The global
+// fixed model keeps its existing fallback routing; an exact provider-qualified
+// id, catalog id, display name or alias selects that provider and model only.
+export function resolveRequestedModel(requested) {
+  const raw = typeof requested === "string" ? requested.trim() : "";
+  if (!raw) return null;
+  const slash = raw.indexOf("/");
+  if (slash > 0) {
+    const prefix = raw.slice(0, slash).trim().toLowerCase();
+    const rest = raw.slice(slash + 1).trim();
+    const provider = PROVIDERS.find((p) => p.id.toLowerCase() === prefix);
+    const found = provider ? catalogModel(provider, rest) : null;
+    if (found) return { providerId: provider.id, modelId: found.id, model: found, requested: raw };
+  }
+  if (raw.toLowerCase() === FIXED_MODEL.toLowerCase()) return null;
+  for (const provider of PROVIDERS) {
+    const found = catalogModel(provider, raw);
+    if (found) return { providerId: provider.id, modelId: found.id, model: found, requested: raw };
+  }
+  return null;
+}
+
 export function createRouter({ adapters, getState, saveState, paceGate, log, emit, usage }) {
   const providerCooldowns = new Map();
   let activeProviderId = getState().stickyProviderId || "";
@@ -142,9 +176,11 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
           ? "needs-relogin"
           : isCooling(a)
             ? (a.errorKind === "new_account_hold" ? "api-hold" : "limited")
-            : !tokenOf(a)
-              ? "no-token"
-              : (a.lastStatus === "error" && a.lastError ? "error" : "active"),
+            : provider.id === "qwenwork" && (a.exceeded === true || (a.quotaRemaining != null && Number.isFinite(Number(a.quotaRemaining)) && Number(a.quotaRemaining) <= 0))
+              ? "limited"
+              : !tokenOf(a)
+                ? "no-token"
+                : (a.lastStatus === "error" && a.lastError ? "error" : "active"),
       cooldownUntil: isCooling(a) ? a.cooldownUntil : 0,
       errorKind: a.errorKind || "",
       errorReason: a.errorReason || "",
@@ -158,6 +194,14 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
       out: Array.isArray(a.out) ? a.out : [],
       sessionBrowser: a.sessionBrowser || "",
       sessionEmail: a.sessionEmail || "",
+      plan: a.plan || "",
+      credits: a.credits ?? a.balance?.balance ?? a.balance?.available ?? a.balance?.remaining ?? null,
+      creditAvailable: a.creditAvailable ?? null,
+      creditTotal: a.creditTotal ?? null,
+      quotaTotal: a.quotaTotal ?? null,
+      email: a.email || "",
+      uid: a.uid || "",
+      name: a.name || "",
     }))).map((a) => {
       const merged = { ...a, token: tokenOf(a) };
       // For providers with an ordered model chain, show the model that is
@@ -166,7 +210,9 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
         const outIds = new Set((merged.out || []).map((o) => o.model));
         const chainIds = provider.models.map((m) => (typeof m === "string" ? m : m.id));
         // A zero-credit account can only use the free model in the chain.
-        const remain = merged.creditAvailable ?? merged.credits ?? null;
+        const remain = provider.id === "qwenwork"
+          ? merged.quotaRemaining
+          : merged.creditAvailable ?? merged.credits ?? null;
         merged.activeModel = remain != null && Number(remain) <= 0
           ? chainIds[0]
           : (chainIds.find((id) => !outIds.has(id)) || chainIds[chainIds.length - 1]);
@@ -190,6 +236,17 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
       models: Array.isArray(provider.models) && provider.models.length
         ? provider.models.map((m) => (typeof m === "string" ? { id: m, free: false } : { id: m.id, free: m.free === true }))
         : [{ id: provider.model, free: false }],
+      modelCatalog: Array.isArray(provider.modelCatalog)
+        ? provider.modelCatalog.map((m) => ({
+          id: m.id,
+          name: m.name || m.id,
+          aliases: Array.isArray(m.aliases) ? m.aliases : [],
+          priceFactor: typeof m.priceFactor === "number" ? m.priceFactor : null,
+          effort: m.effort || "",
+          context: Number(m.maxInputTokens) || provider.context,
+          maxOutput: Number(m.maxOutputTokens) || provider.maxOutput,
+        }))
+        : [],
       baseUrl: provider.baseUrl,
       auth: provider.auth,
       context: provider.context,
@@ -241,7 +298,17 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
     const list = (getState().accounts?.[provider.id] || [])
       .filter((a) => a.enabled !== false && !a.needsRelogin && Boolean(a.token))
       .map((a, idx) => ({ a, idx }));
+    const outOfCredits = (a) => {
+      if (provider.id !== "qwenwork") return false;
+      if (a.exceeded === true) return true;
+      return a.quotaRemaining != null && Number.isFinite(Number(a.quotaRemaining)) && Number(a.quotaRemaining) <= 0;
+    };
     list.sort((x, y) => {
+      // Accounts with an empty wallet are tried only after healthy ones, so a
+      // marked zero-credit account can never shadow a usable one.
+      const ox = outOfCredits(x.a) ? 1 : 0;
+      const oy = outOfCredits(y.a) ? 1 : 0;
+      if (ox !== oy) return ox - oy;
       const cx = isCooling(x.a) ? 1 : 0;
       const cy = isCooling(y.a) ? 1 : 0;
       if (cx !== cy) return cx - cy;
@@ -295,23 +362,42 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
   async function handleModels(req, res) {
     if (req.method !== "GET") return jsonError(res, 405, "method not allowed", "invalid_request_error");
     const limits = sharedLimits();
+    const data = [{
+      id: FIXED_MODEL,
+      object: "model",
+      created: 0,
+      owned_by: "freegate",
+      context_window: limits.context,
+      max_output_tokens: limits.maxOutput,
+      max_tokens: limits.maxOutput,
+    }];
+    const seen = new Set([FIXED_MODEL.toLowerCase()]);
+    for (const provider of PROVIDERS) {
+      for (const m of Array.isArray(provider.modelCatalog) ? provider.modelCatalog : []) {
+        const id = String(m.id || "");
+        if (!id || seen.has(id.toLowerCase())) continue;
+        seen.add(id.toLowerCase());
+        const contextWindow = Number(m.maxInputTokens) || Number(provider.context) || limits.context;
+        const maxOutput = Number(m.maxOutputTokens) || Number(provider.maxOutput) || limits.maxOutput;
+        data.push({
+          id,
+          name: m.name || id,
+          object: "model",
+          created: 0,
+          owned_by: provider.id,
+          context_window: contextWindow,
+          max_output_tokens: maxOutput,
+          max_tokens: maxOutput,
+          price_factor: typeof m.priceFactor === "number" ? m.priceFactor : null,
+        });
+      }
+    }
     res.writeHead(200, {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
       ...CORS,
     });
-    res.end(JSON.stringify({
-      object: "list",
-      data: [{
-        id: FIXED_MODEL,
-        object: "model",
-        created: 0,
-        owned_by: "freegate",
-        context_window: limits.context,
-        max_output_tokens: limits.maxOutput,
-        max_tokens: limits.maxOutput,
-      }],
-    }));
+    res.end(JSON.stringify({ object: "list", data }));
   }
 
   async function handleChat(req, res) {
@@ -330,6 +416,9 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
     });
 
     const limits = sharedLimits();
+    const requestedModelRaw = typeof body?.model === "string" ? body.model.trim() : "";
+    const directModel = resolveRequestedModel(requestedModelRaw);
+    const outputModel = directModel ? requestedModelRaw : FIXED_MODEL;
     const base = { ...body, model: FIXED_MODEL };
     const asked = Number(base.max_tokens ?? base.max_completion_tokens ?? base.max_output_tokens);
     delete base.max_completion_tokens;
@@ -345,7 +434,10 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
       requestId,
       type: "incoming",
       endpoint: "POST /v1/chat/completions",
-      model: FIXED_MODEL,
+      model: outputModel,
+      requestedModel: requestedModelRaw,
+      directProvider: directModel?.providerId || "",
+      directModel: directModel?.modelId || "",
       stream: wantsStream,
       tools: Array.isArray(base.tools) && base.tools.length > 0,
       candidates: providers.map((x) => x.id),
@@ -356,7 +448,7 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
     // never returns "all unavailable" while a provider might have recovered.
     // Cooldown order is: sticky provider, then healthy (non-cooling) providers
     // by priority, then cooling providers by priority.
-    const ordered = [...providers].sort((a, b) => {
+    const sortedProviders = [...providers].sort((a, b) => {
       const ca = providerCooling(a) ? 1 : 0;
       const cb = providerCooling(b) ? 1 : 0;
       if (ca !== cb) return ca - cb;
@@ -364,6 +456,9 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
       if (b.id === activeProviderId) return 1;
       return a.priority - b.priority;
     });
+    const ordered = directModel
+      ? sortedProviders.filter((p) => p.id === directModel.providerId)
+      : sortedProviders;
 
     let headersSent = false;
     let beat = null;
@@ -399,21 +494,23 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
       const adapter = adapters.get(provider.id);
       if (!adapter) continue;
       const cap = Math.min(provider.maxOutput, limits.maxOutput);
-      const accounts = provider.uiManager === "api-key-multi-account" ? accountOrder(provider) : [null];
+      const accounts = provider.uiManager === "api-key-multi-account" || provider.accountRotation === true ? accountOrder(provider) : [null];
       // A provider may expose an ordered model list (WorkBuddy: the free
       // deepseek-v4.1-flash first, then the credit-charging -sg model). Try
       // every model in order for every account; a model-level limit moves to
       // the next model before the next provider is ever considered.
-      const modelChain = Array.isArray(provider.models) && provider.models.length
-        ? provider.models.map((m) => (typeof m === "string" ? { id: m, free: false } : m))
-        : [{ id: provider.model, free: false }];
+      const modelChain = directModel && provider.id === directModel.providerId
+        ? [{ id: directModel.modelId, free: false }]
+        : (Array.isArray(provider.models) && provider.models.length
+          ? provider.models.map((m) => (typeof m === "string" ? { id: m, free: false } : m))
+          : [{ id: provider.model, free: false }]);
       // Declared order is the contract (free first, then the credit model).
       // The adapter may report which model is healthy right now from its own
       // ledger: pick the first healthy model in the declared order, so the
       // preferred model is used and the next one is the backup. If the ledger
       // has no data, the declared order itself is tried.
       let liveModels = null;
-      if (modelChain.length > 1 && typeof adapter.modelStatus === "function") {
+      if (!directModel && modelChain.length > 1 && typeof adapter.modelStatus === "function") {
         try {
           const st = await adapter.modelStatus();
           liveModels = Array.isArray(st?.models) ? st.models : null;
@@ -464,6 +561,7 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
               stream: wantsStream,
               signal: signalCtrl.signal,
               accountId: account?.id,
+              responseModel: outputModel,
               onUsage: (u) => { usageSeen = u; },
             });
             // Only the account is sticky at runtime. The default provider is
@@ -534,7 +632,7 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
               "Cache-Control": "no-store",
               ...CORS,
             });
-            res.end(JSON.stringify({ ...result.body, model: FIXED_MODEL }));
+            res.end(JSON.stringify({ ...result.body, model: outputModel }));
             return;
           }
           startBeat();
@@ -594,7 +692,11 @@ export function createRouter({ adapters, getState, saveState, paceGate, log, emi
             // account. The provider is cooled only when every model in its
             // chain failed on the last attempt.
             const lastModel = oi === orderedModels.length - 1;
-            if (orderedModels.length === 1 || lastModel) {
+            // An explicit balance error belongs to the account, not to the
+            // requested model: cool it immediately instead of retrying every
+            // model in the provider's chain with the same empty wallet.
+            const accountScoped = status === 402 || /balance_insufficient/i.test(`${err?.code || ""} ${err?.reason || ""} ${text}`);
+            if (orderedModels.length === 1 || lastModel || accountScoped) {
               markAccountError(provider.id, account?.id, err, null, limited);
             }
             providerModelLimited = limited || down;

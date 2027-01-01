@@ -36,6 +36,10 @@ npm run release
 - The panel is opened with the OS default browser: `xdg-open` on Linux/Ubuntu and `cmd /c start` on Windows.
 - `vendor/workbuddy-proxy/src/` is spawned as a child process using the same bundled Node runtime; `src/child-watchdog.cjs` terminates it if the parent disappears.
 - The bundled Node 16 runtime has a GLIBC 2.17 baseline and runs on Ubuntu 18.04 and newer.
+- QwenWork's supervised signup requires a Chrome/Chromium/Edge executable. The Prerequisites panel checks it at runtime, installs Chrome through `winget` or Google's standalone installer on Windows, and uses the detected Linux package manager with `pkexec` for elevation. The generator resolves the browser path again when starting a job, so an install made from the panel is usable without restarting FreeGate. The optional Psiphon client is downloaded at runtime from the official Psiphon binary repository into the user's data folder, not into the install folder or release artifacts.
+- `src/network/` is the Proxy Network subsystem; it stores configuration under the user's data folder (`network/config.json`, `network/psiphon/`, `network/secret.key`) and never writes into the install folder or source tree. The release artifacts contain only application files.
+- Windows provider data is stored under `%APPDATA%\\freegate`; WorkBuddy's child process receives both `HOME` and `USERPROFILE` pointing to its persistent runtime subdirectory because Node on Windows uses `USERPROFILE` for `os.homedir()`. Existing WorkBuddy accounts are migrated from the legacy `%USERPROFILE%\\.workbuddy-proxy` store when the new runtime store is empty; the original file is retained. Linux data remains under `~/.config/freegate`.
+- `src/instance-lock.js` uses an atomic per-user lock in the data directory to reject duplicate daemon launches and avoid multiple in-memory state copies writing the same provider configuration.
 
 ## Autostart and uninstall
 

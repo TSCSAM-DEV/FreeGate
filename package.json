@@ -1,8 +1,8 @@
 {
   "name": "freegate",
   "productName": "FreeGate",
-  "version": "1.0.0",
-  "description": "FreeGate - local OpenAI-compatible web proxy with a bilingual web panel for free AI models",
+  "version": "1.0.23",
+  "description": "FreeGate - local OpenAI-compatible web proxy with an English web panel for free AI models",
   "main": "src/entry.cjs",
   "type": "module",
   "private": true,

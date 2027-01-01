@@ -105,24 +105,31 @@ export class PaceGate {
       this.tables.set(key, stamps);
       if (stamps.length >= rpm) {
         const wait = Math.max(50, windowMs - (now - stamps[0]) + 20);
+        if (deadline && now + wait > deadline) {
+          const e = new Error("Timed out waiting for a free request slot");
+          e.status = 429;
+          e.stage = "pace_gate";
+          throw e;
+        }
         await sleep(wait, signal);
         continue;
       }
       const last = stamps[stamps.length - 1] || 0;
       const since = now - last;
       if (last && since < gapMs) {
-        await sleep(gapMs - since, signal);
+        const wait = gapMs - since;
+        if (deadline && now + wait > deadline) {
+          const e = new Error("Timed out waiting for a free request slot");
+          e.status = 429;
+          e.stage = "pace_gate";
+          throw e;
+        }
+        await sleep(wait, signal);
         continue;
       }
-      // Never wait longer than the RPM reset window for a single slot; a
-      // stale stamp should expire rather than stall the entire test lane.
-      const wait = Math.max(50, windowMs - (now - stamps[0]) + 20);
-      if (deadline && now + wait > deadline) {
-        const e = new Error("Timed out waiting for a free request slot");
-        e.status = 429;
-        e.stage = "pace_gate";
-        throw e;
-      }
+      // Under the per-minute cap and past the minimum spacing gap: the slot
+      // is free now. Waiting for the oldest stamp to expire here would reject
+      // every second request for providers with maxConcurrent > 0.
       stamps.push(Date.now());
       return;
     }

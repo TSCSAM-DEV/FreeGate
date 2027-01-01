@@ -13,6 +13,17 @@ import { CORS, isRateLimited, jsonError, safeEqual } from "./utils.js";
 import { inputTokensOf, recordSybilInputTokens } from "./sybil.js";
 import { applyErrorToAccount, classifyError, clearAccountError, reasonLabel } from "./errors.js";
 import { createKeyedQueue } from "./serial.js";
+import {
+  cancelQwenLogin,
+  createQwenWorkAdapter,
+  pollQwenLogin,
+  refreshQwenAccount,
+  startQwenLogin,
+  upsertQwenAccount,
+} from "./qwenwork.js";
+import { createQwenWorkGenerator } from "./qwenwork-generator.js";
+import { createPrerequisiteManager } from "./prerequisites.js";
+import { createNetworkModule } from "./network/index.js";
 
 export function accountTestModelChain(providerId, chain, mode = "free") {
   const models = Array.isArray(chain) ? chain : [];
@@ -50,8 +61,11 @@ export function createAccountRecord(provider, payload = {}, existing = []) {
 }
 
 export async function createFreeGate({ getState, setState, emit = () => {}, openExternal, panel = null }) {
+  // Capture the data directory at startup so a changed environment (for
+  // example in tests) can never redirect a running core into another store.
+  const stateDir = dataDir();
   const save = (s) => {
-    saveState(s);
+    saveState(s, stateDir);
     setState(s);
   };
   const log = createLogger(emit);
@@ -69,14 +83,24 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
     return origRequest(id, provider, ms, extra);
   };
   log.info("FreeGate started");
+  const network = createNetworkModule({ dataDir: stateDir, log });
 
   const adapters = new Map();
   const workbuddy = await createWorkbuddyAdapter({ getState, saveState: save, log });
   adapters.set("workbuddy", workbuddy);
+  const qwenworkGenerator = createQwenWorkGenerator({
+    getState, saveState: save, log, dataDir: stateDir,
+    pickExit: (source) => network.pickExit(source),
+    markExitFailure: (exit) => network.markExitFailure(exit),
+    getRelay: (id) => network.getRelayForRequest(id),
+  });
+  const prerequisites = createPrerequisiteManager({ dataDir: stateDir });
 
   for (const p of PROVIDERS) {
     if (p.uiManager === "api-key-multi-account") {
       adapters.set(p.id, createApiKeyAdapter(p, { getState, saveState: save, paceGate }));
+    } else if (p.id === "qwenwork") {
+      adapters.set(p.id, createQwenWorkAdapter(p, { getState, saveState: save, paceGate, log }));
     }
   }
 
@@ -207,10 +231,13 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
       autoStart: getState().autoStart,
       updateCheck: getState().updateCheck,
       update: getState().updateInfo || null,
-      language: getState().language === "fa" ? "fa" : "en",
+      language: "en",
       theme: getState().theme || "system",
       minimizeToTray: getState().minimizeToTray !== false,
       dataDir: dataDir(),
+      prerequisites: prerequisites.status(),
+      network: network.snapshot(),
+      qwenworkGenerator: qwenworkGenerator.publicState(),
       telemetry: {
         successes: stats.successes,
         fallbacks: stats.fallbacks,
@@ -241,11 +268,12 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
       const now = Date.now();
       const targets = [];
       for (const provider of PROVIDERS) {
-        if (provider.uiManager !== "api-key-multi-account") continue;
+        if (provider.uiManager !== "api-key-multi-account" && provider.id !== "qwenwork") continue;
         if ((s.disabledProviders || []).includes(provider.id)) continue;
         const list = s.accounts?.[provider.id] || [];
         for (const acc of list) {
           if (acc.enabled === false || !acc.token) continue;
+          if (provider.id === "qwenwork" && acc.needsRelogin) continue;
           if (Number(acc.cooldownUntil || 0) > now) {
             targets.push({ provider, acc });
           } else if (acc.lastStatus === "error" && acc.lastError && !acc.cooldownUntil) {
@@ -261,6 +289,21 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
             if (!current || current.enabled === false || !current.token) return null;
             const stillFailed = current.lastStatus === "error" && current.lastError;
             if (Number(current.cooldownUntil || 0) <= Date.now() && !stillFailed) return null;
+            if (provider.id === "qwenwork") {
+              // QwenWork rechecks are strictly read-only. The old path sent a
+              // real chat completion (and minted a desktop model session) for
+              // a cooled account that still had credits; the same kind of model
+              // probe is what triggered upstream credit blocking before, so a
+              // recheck now only refreshes quota, balance and catalog. The
+              // account recovers when the provider reports a positive balance.
+              const adapter = adapters.get(provider.id);
+              const refreshed = await adapter.refreshAccount(current.id);
+              const quota = refreshed?.quota;
+              const usable = quota && quota.exceeded !== true
+                && quota.remaining != null && Number(quota.remaining) > 0;
+              if (!usable) return null;
+              return { probe: { ok: true, readOnly: true }, accountId: accId };
+            }
             const release = await paceGate.acquireConcurrent(provider, current.id);
             try {
               const probe = await testAccount(provider, current, sendApiKeyRequest);
@@ -359,6 +402,99 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
     if (!provider) throw new Error("Invalid provider");
     if (!accountId) throw new Error("Select an account to test");
     const started = Date.now();
+    if (provider.id === "qwenwork") {
+      const acc = (getState().accounts?.qwenwork || []).find((a) => a.id === accountId && a.token);
+      if (!acc) {
+        return {
+          ok: false,
+          provider: providerId,
+          label: provider.label,
+          ms: Date.now() - started,
+          stage: "account_selection",
+          detail: "Account not found or has no valid token",
+          results: [],
+        };
+      }
+      // Keep QwenWork account tests read-only; a model probe can trigger upstream credit blocking.
+      const adapter = adapters.get(providerId);
+      let probe;
+      try {
+        const quota = await adapter.verifyAccount(acc.id);
+        const remaining = quota.remaining;
+        const limited = quota.exceeded === true || (remaining != null && Number(remaining) <= 0);
+        const detail = remaining == null
+          ? "Read-only account check passed; quota is unavailable"
+          : limited
+            ? "Access limited: insufficient balance (balance_insufficient / insufficient_quota)"
+            : `Account verified; ${Number(remaining)} credits remain`;
+        probe = {
+          model: "Read-only account check",
+          ok: true,
+          limited,
+          readOnly: true,
+          ms: Date.now() - started,
+          status: 200,
+          code: 0,
+          detail,
+          servedModel: "",
+          stage: "",
+        };
+      } catch (err) {
+        const status = Number(err?.status) || 0;
+        const detail = String(err?.message || err).slice(0, 400);
+        probe = {
+          model: "Read-only account check",
+          ok: false,
+          limited: isRateLimited(status, detail),
+          readOnly: true,
+          ms: Date.now() - started,
+          status,
+          code: Number(err?.code) || 0,
+          stage: err?.stage || "account verification",
+          detail,
+          servedModel: "",
+        };
+      }
+      const fresh = (getState().accounts?.qwenwork || []).find((a) => a.id === acc.id);
+      if (fresh) {
+        if (probe.ok) {
+          clearAccountError(fresh);
+          fresh.cooldownUntil = 0;
+          if (probe.limited) fresh.errorReason = "Insufficient credits";
+        } else {
+          const classified = classifyError({
+            status: probe.status,
+            code: probe.code,
+            message: `${probe.stage}: ${probe.detail}`,
+            stage: probe.stage,
+          }, { provider });
+          applyErrorToAccount(fresh, classified);
+        }
+        save(getState());
+      }
+      const outcome = probe.ok
+        ? (probe.limited ? "LIMITED (read-only)" : "verified (read-only)")
+        : "FAILED";
+      log.info(`Account test ${provider.label} / ${acc.label}: ${outcome}`, {
+        provider: provider.label, providerId: provider.id,
+        account: acc.label || "", accountId: acc.id || "",
+        ms: probe.ms, reason: probe.ok ? (probe.limited ? probe.detail : "") : probe.detail,
+      });
+      await refreshProviders();
+      return {
+        ok: probe.ok && !probe.limited,
+        provider: providerId,
+        label: provider.label,
+        ms: Date.now() - started,
+        status: probe.status,
+        stage: probe.ok ? "" : probe.stage,
+        detail: probe.detail,
+        selectedModel: "",
+        models: [probe],
+        results: [{ accountId: acc.id, label: acc.label, ...probe }],
+        accounts: [{ accountId: acc.id, label: acc.label, models: [probe], ...probe }],
+      };
+    }
     if (provider.uiManager === "api-key-multi-account") {
       const list = getAccounts(getState(), providerId).filter((a) => a.token);
       const targets = list.filter((a) => a.id === accountId);
@@ -586,6 +722,21 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
     return out;
   }
 
+  async function completeQwenLogin(login, state) {
+    const acc = upsertQwenAccount(state, login, { providerId: "qwenwork" });
+    save(state);
+    const fresh = (getState().accounts?.qwenwork || []).find((a) => a.id === acc.id) || acc;
+    try {
+      await refreshQwenAccount(fresh, { save });
+    } catch {}
+    save(getState());
+    log.info(`QwenWork account added${fresh.label ? " / " + fresh.label : ""}`, {
+      providerId: "qwenwork", provider: "QwenWork", account: fresh.label || "",
+    });
+    await refreshProviders();
+    return fresh;
+  }
+
   async function handleIpc(action, payload = {}) {
     const s = getState();
     switch (action) {
@@ -634,6 +785,14 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
         if (typeof payload.token === "string") acc.token = payload.token.trim();
         if (typeof payload.label === "string") acc.label = payload.label.trim() || acc.label;
         if (typeof payload.enabled === "boolean") acc.enabled = payload.enabled;
+        if (payload.cooldownUntil === 0) {
+          acc.cooldownUntil = 0;
+          acc.lastError = "";
+          acc.lastStatus = "";
+          acc.errorKind = "";
+          acc.errorReason = "";
+          if (acc.needsRelogin) acc.needsRelogin = false;
+        }
         save(s);
         log.info("Account updated");
         await refreshProviders();
@@ -689,8 +848,7 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
       }
       case "set-preferences": {
         const next = { ...s };
-        if (payload.language === "fa" || payload.language === "en") next.language = payload.language;
-        next.language = next.language === "fa" ? "fa" : "en";
+        next.language = "en";
         if (["dark", "light", "system"].includes(payload.theme)) next.theme = payload.theme;
         if (typeof payload.minimizeToTray === "boolean") next.minimizeToTray = payload.minimizeToTray;
         save(next);
@@ -817,6 +975,92 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
         return workbuddy.login();
       case "workbuddy-status":
         return workbuddy.status();
+      case "qwenwork-login": {
+        const info = startQwenLogin({ timeoutMs: 5 * 60 * 1000 });
+        log.info("QwenWork sign-in started; complete it in the browser", {
+          providerId: "qwenwork", provider: "QwenWork", type: "route",
+        });
+        return { url: info.url, state: info.state, expiresAt: info.expiresAt };
+      }
+      case "qwenwork-login-status": {
+        const stateId = String(payload.state || "");
+        if (!stateId) throw new Error("Login state is required");
+        try {
+          const res = await pollQwenLogin(stateId);
+          if (!res.done) return { done: false };
+          const fresh = await completeQwenLogin(res.login, getState());
+          return { done: true, accountId: fresh.id };
+        } catch (err) {
+          if (Number(err?.status) === 400) return { done: false, error: err.message };
+          throw err;
+        }
+      }
+      case "qwenwork-login-cancel": {
+        cancelQwenLogin(String(payload.state || ""));
+        return true;
+      }
+      case "qwenwork-refresh": {
+        const adapter = adapters.get("qwenwork");
+        const accountId = String(payload.accountId || "");
+        if (accountId) {
+          const out = await adapter.refreshAccount(accountId);
+          await refreshProviders();
+          return out;
+        }
+        const out = await adapter.refreshAll();
+        await refreshProviders();
+        return out;
+      }
+      case "network-action":
+        return network.action(String(payload.op || ""), payload);
+      case "prerequisites-status":
+        return prerequisites.status();
+      case "prerequisites-install":
+        return prerequisites.install(String(payload.id || ""));
+      case "prerequisites-install-all":
+        return prerequisites.installAll();
+      case "qwenwork-generator-config":
+        return qwenworkGenerator.getConfig();
+      case "qwenwork-generator-save-config": {
+        const config = qwenworkGenerator.saveConfig(payload.config || payload);
+        log.info("QwenWork generator settings saved", {
+          providerId: "qwenwork", provider: "QwenWork", type: "route",
+        });
+        return config;
+      }
+      case "qwenwork-generator-save-email": {
+        const mail = qwenworkGenerator.saveEmailConfig(payload.config || payload);
+        log.info("QwenWork Email Setup saved", {
+          providerId: "qwenwork", provider: "QwenWork", type: "route",
+        });
+        return mail;
+      }
+      case "qwenwork-generator-pause":
+        return qwenworkGenerator.pause();
+      case "qwenwork-generator-resume":
+        return qwenworkGenerator.resume();
+      case "qwenwork-generator-stop":
+        return qwenworkGenerator.stopActive();
+      case "qwenwork-generator-reset":
+        return qwenworkGenerator.reset();
+      case "qwenwork-generate-start": {
+        if (payload.mode === "manual") qwenworkGenerator.saveConfig({ manual: payload });
+        else qwenworkGenerator.saveConfig({ auto: payload });
+        const job = qwenworkGenerator.start(payload);
+        const detail = job.mode === "manual"
+          ? `${job.attemptLimit} account(s)`
+          : job.runMode === "attempts" ? `budget ${job.attemptLimit}` : `target ${job.target}`;
+        log.info(`QwenWork ${job.mode === "manual" ? "manual signup" : "auto generator"} started (${detail})`, {
+          providerId: "qwenwork", provider: "QwenWork", type: "route",
+        });
+        return job;
+      }
+      case "qwenwork-generate-status": {
+        return qwenworkGenerator.status(String(payload.jobId || ""));
+      }
+      case "qwenwork-generate-cancel": {
+        return qwenworkGenerator.cancel(String(payload.jobId || ""));
+      }
       case "reset-cooldown": {
         router.clearCooldown(String(payload.id || ""));
         log.info("Provider cooldown cleared");
@@ -835,16 +1079,19 @@ export async function createFreeGate({ getState, setState, emit = () => {}, open
     clearInterval(updateTimer);
     clearInterval(recheckTimer);
     try { server.close(); } catch {}
+    try { network.stopSync(); } catch {}
     try { workbuddy.stop(); } catch {}
+    try { qwenworkGenerator.stop(); cancelQwenLogin(); } catch {}
   }
 
   async function stop() {
     stopSync();
+    try { await network.stop(); } catch {}
     await new Promise((resolve) => {
       if (!server.listening) return resolve();
       try { server.close(() => resolve()); } catch { resolve(); }
     });
   }
 
-  return { api, refreshProviders, handleIpc, runLiveTest, stop, stopSync, log, adapters, router, recheckCooled, server };
+  return { api, refreshProviders, handleIpc, runLiveTest, stop, stopSync, log, adapters, router, recheckCooled, server, network };
 }

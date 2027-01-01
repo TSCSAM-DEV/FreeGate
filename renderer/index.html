@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body data-theme="dark">
-  <div class="app-shell">
+  <div class="app-shell" id="global-shell">
     <aside class="sidebar" id="sidebar">
       <div class="brand">
         <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
@@ -27,6 +27,7 @@
       </div>
 
       <nav class="nav" id="nav">
+        <div class="nav-group-label" data-i18n="nav.group.gateway">Gateway</div>
         <button class="nav-item active" data-view="dashboard">
           <svg viewBox="0 0 24 24" class="ico"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
           <span data-i18n="nav.dashboard">Dashboard</span>
@@ -36,6 +37,21 @@
           <span data-i18n="nav.providers">Providers</span>
           <span class="nav-badge mono" id="nav-providers-badge">0/0</span>
         </button>
+
+        <div class="nav-group-label" data-i18n="nav.group.network">Network</div>
+        <button class="nav-item nav-tree-toggle" id="nav-network-toggle" data-nav-toggle="network" type="button" aria-expanded="true">
+          <svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.2 3 14.8 0 18M12 3c-3 3.2-3 14.8 0 18"/></svg>
+          <span data-i18n="nav.network">Proxy Network</span>
+          <span class="nav-tree-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" class="ui-ico"><path d="M9 6l6 6-6 6"/></svg></span>
+        </button>
+        <div class="nav-tree" id="nav-network-tree">
+          <button class="nav-item nav-sub-item" data-view="network" data-network-view="overview" data-i18n="network.tab.overview">Overview</button>
+          <button class="nav-item nav-sub-item" data-view="network" data-network-view="psiphon" data-i18n="network.tab.psiphon">Psiphon</button>
+          <button class="nav-item nav-sub-item" data-view="network" data-network-view="relays" data-i18n="network.tab.relays">Relays</button>
+          <button class="nav-item nav-sub-item" data-view="network" data-network-view="proxies" data-i18n="network.tab.proxies">Proxies</button>
+        </div>
+
+        <div class="nav-group-label" data-i18n="nav.group.monitoring">Monitoring</div>
         <button class="nav-item" data-view="logs">
           <svg viewBox="0 0 24 24" class="ico"><path d="M4 5h16M4 10h16M4 15h10M4 20h7"/></svg>
           <span data-i18n="nav.logs">Logs</span>
@@ -44,6 +60,12 @@
         <button class="nav-item" data-view="usage">
           <svg viewBox="0 0 24 24" class="ico"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
           <span data-i18n="nav.usage">Usage</span>
+        </button>
+
+        <div class="nav-group-label" data-i18n="nav.group.system">System</div>
+        <button class="nav-item" data-view="prerequisites">
+          <svg viewBox="0 0 24 24" class="ico"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.64 5.64l2.12 2.12M16.24 16.24l2.12 2.12M18.36 5.64l-2.12 2.12M7.76 16.24l-2.12 2.12"/><circle cx="12" cy="12" r="5"/></svg>
+          <span data-i18n="nav.prerequisites">Prerequisites</span>
         </button>
         <button class="nav-item" data-view="settings">
           <svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3H9a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8V9a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1Z"/></svg>
@@ -76,6 +98,7 @@
     </aside>
 
     <div class="content-wrap">
+      <div class="top-strip" id="top-strip"></div>
       <main class="content">
         <section class="view active" id="view-dashboard">
           <div class="page-head">
@@ -108,11 +131,17 @@
         <section class="view" id="view-providers">
           <div class="page-head">
             <h1 data-i18n="nav.providers">Providers</h1>
+            <p class="subtitle" data-i18n="providers.pageSubtitle">Choose a provider to manage its pool, models, routing and tools.</p>
           </div>
-          <div class="master-detail">
-            <div class="provider-list" id="provider-list"></div>
-            <div class="provider-detail" id="provider-detail"></div>
+          <div class="provider-grid" id="provider-grid"></div>
+        </section>
+
+        <section class="view" id="view-prerequisites">
+          <div class="page-head">
+            <h1 data-i18n="nav.prerequisites">Prerequisites</h1>
+            <p class="subtitle" data-i18n="prereq.subtitle">Check requirements and install missing optional components.</p>
           </div>
+          <div id="prerequisites-content"></div>
         </section>
 
         <section class="view" id="view-logs">
@@ -138,12 +167,12 @@
             <div class="log-table-wrap">
               <table class="log-table">
                 <colgroup>
-                  <col style="width:74px">
-                  <col style="width:88px">
-                  <col style="width:82px">
-                  <col style="width:160px">
-                  <col style="width:62px">
-                  <col style="width:66px">
+                  <col class="col-time">
+                  <col class="col-req">
+                  <col class="col-action">
+                  <col class="col-route">
+                  <col class="col-status">
+                  <col class="col-latency">
                   <col>
                 </colgroup>
                 <thead><tr>
@@ -167,6 +196,7 @@
             <p class="subtitle" data-i18n="usage.subtitle">Local token usage and request counters</p>
           </div>
           <div class="kpi-grid" id="usage-kpis"></div>
+          <div id="usage-telemetry"></div>
           <div class="card">
             <div class="card-head">
               <div>
@@ -189,6 +219,15 @@
           </div>
         </section>
 
+        <section class="view" id="view-network">
+          <div class="page-head">
+            <h1 data-i18n="network.title">Proxy Network</h1>
+            <p class="subtitle" data-i18n="network.subtitle">Manage Psiphon tunnels, relays and custom proxies as interchangeable exits.</p>
+          </div>
+          <div class="network-tabs" id="network-tabs"></div>
+          <div id="network-content"></div>
+        </section>
+
         <section class="view" id="view-settings">
           <div class="page-head">
             <h1 data-i18n="nav.settings">Settings</h1>
@@ -200,8 +239,44 @@
           <div class="page-head">
             <h1 data-i18n="nav.about">About</h1>
           </div>
-          <div class="settings-col" id="about-content"></div>
+          <div id="about-content"></div>
         </section>
+      </main>
+    </div>
+  </div>
+
+  <div class="provider-shell hidden" id="provider-shell">
+    <aside class="sidebar provider-sidebar" id="provider-sidebar">
+      <div class="provider-side-head">
+        <button class="back-card" id="provider-back" type="button">
+          <svg viewBox="0 0 24 24" class="ico" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
+          <span class="back-card-text">
+            <span class="back-title" data-i18n="provider.back">Back to gateway</span>
+            <span class="back-sub" data-i18n="provider.backSub">All providers</span>
+          </span>
+        </button>
+        <div class="provider-identity">
+          <div class="provider-logo" id="provider-side-logo">FG</div>
+          <div class="provider-ident-text">
+            <strong id="provider-side-name"></strong>
+            <span id="provider-side-type"></span>
+          </div>
+        </div>
+      </div>
+      <nav class="nav provider-nav" id="provider-nav"></nav>
+      <div class="sidebar-bottom provider-side-bottom">
+        <div class="routing-card" id="provider-routing-card"></div>
+        <div class="provider-enable-row">
+          <span data-i18n="provider.enabled">Provider enabled</span>
+          <button class="pl-switch on" id="provider-enable-toggle" type="button" title="Provider enabled" aria-pressed="true"><span></span></button>
+        </div>
+        <button class="btn danger small provider-disable-btn" id="provider-disable-btn" type="button"></button>
+      </div>
+    </aside>
+    <div class="content-wrap">
+      <main class="content provider-content">
+        <div class="provider-workspace-head" id="provider-workspace-head"></div>
+        <div id="provider-workspace-main"></div>
       </main>
     </div>
   </div>
@@ -217,7 +292,7 @@
     </div>
   </div>
 
-  <div class="toast hidden" id="toast"></div>
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
   <script src="i18n.js"></script>
   <script src="app.js"></script>
 </body>

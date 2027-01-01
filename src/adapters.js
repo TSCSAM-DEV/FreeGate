@@ -3,8 +3,9 @@
 // None of the vendored code is modified here; only the boundary is adapted.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FIXED_MODEL, PROVIDER_BY_ID } from "./providers.js";
@@ -109,16 +110,37 @@ function spawnNode(args, env, log, cwd = ROOT) {
 }
 
 // Writable runtime data root in userData/runtime. The vendored WorkBuddy
-// proxy reads os.homedir()/.workbuddy-proxy/store.json; HOME is pointed here
-// so nothing is ever written under /opt/FreeGate or Program Files.
-function ensureRuntimeTree() {
-  const runtime = join(dataDir(), "runtime");
+// proxy reads os.homedir()/.workbuddy-proxy/store.json. On Windows, Node uses
+// USERPROFILE instead of HOME, so both variables must point to this directory.
+export function ensureRuntimeTree({ root = dataDir(), platform = process.platform, userHome = homedir() } = {}) {
+  const runtime = join(root, "runtime");
   const wb = join(runtime, "workbuddy-proxy");
-  mkdirSync(join(wb, ".workbuddy-proxy"), { recursive: true });
-  const store = join(wb, ".workbuddy-proxy", "store.json");
-  if (!existsSync(store)) {
-    writeFileSync(store, JSON.stringify({ version: 2, apiKey: "", accounts: [], primaryId: "", chargeMode: "prefer" }));
+  const wbStoreDir = join(wb, ".workbuddy-proxy");
+  mkdirSync(wbStoreDir, { recursive: true });
+  const store = join(wbStoreDir, "store.json");
+  const blankStore = { version: 2, apiKey: "", accounts: [], primaryId: "", chargeMode: "prefer" };
+  if (platform === "win32") {
+    const legacyStore = join(userHome, ".workbuddy-proxy", "store.json");
+    if (existsSync(legacyStore)) {
+      try {
+        const legacyText = readFileSync(legacyStore, "utf8");
+        const legacy = JSON.parse(legacyText);
+        const legacyHasData = Boolean(legacy.apiKey || legacy.primaryId || (Array.isArray(legacy.accounts) && legacy.accounts.length));
+        let targetHasData = false;
+        if (existsSync(store)) {
+          try {
+            const target = JSON.parse(readFileSync(store, "utf8"));
+            targetHasData = Boolean(target.apiKey || target.primaryId || (Array.isArray(target.accounts) && target.accounts.length));
+          } catch {}
+        }
+        if (legacyHasData && !targetHasData) {
+          writeFileSync(store, legacyText, { mode: 0o600 });
+          try { chmodSync(store, 0o600); } catch {}
+        }
+      } catch {}
+    }
   }
+  if (!existsSync(store)) writeFileSync(store, JSON.stringify(blankStore), { mode: 0o600 });
   return { runtime, wb, store };
 }
 
@@ -126,19 +148,24 @@ function ensureRuntimeTree() {
 // Priority 1: WorkBuddy (vendored source, untouched)
 // ---------------------------------------------------------------------------
 
-export async function createWorkbuddyAdapter({ getState, saveState, log }) {
-  const port = await freePort(3400);
-  const base = `http://127.0.0.1:${port}`;
-  const { wb: wbRoot, store: storePath } = ensureRuntimeTree();
-  const env = {
+export function workbuddyChildEnv(port, wbRoot, { platform = process.platform, parentPid = process.pid } = {}) {
+  return {
     PORT: String(port),
     HOST: "127.0.0.1",
     WB_TWIN: "0",
     WB_COMPACT_BUFFER: "0",
     WB_QUIET: "1",
     HOME: wbRoot,
-    FREEGATE_PARENT_PID: String(process.pid),
+    ...(platform === "win32" ? { USERPROFILE: wbRoot } : {}),
+    FREEGATE_PARENT_PID: String(parentPid),
   };
+}
+
+export async function createWorkbuddyAdapter({ getState, saveState, log }) {
+  const port = await freePort(3400);
+  const base = `http://127.0.0.1:${port}`;
+  const { wb: wbRoot, store: storePath } = ensureRuntimeTree();
+  const env = workbuddyChildEnv(port, wbRoot);
   let child = null;
   const calls = createSerialQueue();
   // Account store mutations (sync, remove, toggle, reset) share one serial
@@ -161,7 +188,17 @@ export async function createWorkbuddyAdapter({ getState, saveState, log }) {
     await waitForHttp(base + "/health", 20000);
     log?.info("WorkBuddy internal service ready");
   };
-  await start();
+  try {
+    await start();
+  } catch (err) {
+    try { child?.kill("SIGTERM"); } catch {}
+    child = null;
+    // The shared FreeGate API must still start when an optional provider child
+    // cannot boot (for example, a missing Windows runtime dependency). Keep the
+    // adapter visible as unavailable so the user can continue with other
+    // providers and retry WorkBuddy from the panel.
+    log?.warn(`WorkBuddy internal service unavailable at startup: ${err?.message || err}`);
+  }
 
   async function callUnlocked(body, { stream, signal, onFirstByte, onUsage } = {}) {
     const provider = PROVIDER_BY_ID.get("workbuddy");

@@ -1,6 +1,6 @@
 # FreeGate Compatibility Matrix
 
-FreeGate 1.0.0 is a pure Node.js application with a bundled Node.js 16.20.2 runtime. It has no Electron dependency and no desktop window.
+FreeGate 1.0.23 is a pure Node.js application with a bundled Node.js 16.20.2 runtime. It has no Electron dependency and no desktop window.
 
 ## Windows
 
@@ -8,7 +8,7 @@ FreeGate 1.0.0 is a pure Node.js application with a bundled Node.js 16.20.2 runt
 | --- | --- | --- | --- |
 | Windows 7 SP1 | x64 | Bundled Node 16.20.2 (Windows x64) | Builds and targets Windows x64; native execution on Windows 7/8/8.1/10/11 hardware has not been smoke-tested here |
 | Windows 8 / 8.1 | x64 | Bundled Node 16.20.2 (Windows x64) | Same as above |
-| Windows 10 / 11 | x64 | Bundled Node 16.20.2 (Windows x64) | Built here; native execution needs a hardware smoke test |
+| Windows 10 / 11 | x64 | Bundled Node 16.20.2 (Windows x64) | Windows artifacts are built from the same source; earlier builds were smoke-tested under Wine 9.0. Native Windows execution of this release should be smoke-tested on real hardware |
 
 Windows artifacts are unsigned; SmartScreen may show a warning. Windows ARM64 and 32-bit Windows are not supported by the single x64 build.
 
@@ -23,7 +23,7 @@ Windows artifacts are unsigned; SmartScreen may show a warning. Windows ARM64 an
 
 Linux ARM64 is not supported by this x64 release.
 
-Linux prerequisites: 64-bit x86-64 with GLIBC 2.17 or newer, and a browser to open the local web panel. Outbound HTTPS (443) to providers and `api.github.com` is required. No external Node.js, Python, or Electron installation is required.
+Linux prerequisites: 64-bit x86-64 with GLIBC 2.17 or newer, and a browser to open the local web panel. Outbound HTTPS (443) to providers, `api.github.com`, `s3.amazonaws.com` (official Psiphon server list) and Vercel (only if you deploy or use relays) is required. No external Node.js, Python, or Electron installation is required. Psiphon additionally requires the optional Psiphon client binary, which can be installed from Prerequisites.
 
 ## Artifacts
 

@@ -100,6 +100,8 @@ function redactString(text, secrets) {
   out = out.replace(/hub_[a-f0-9]{16,}/gi, (m) => maskSecret(m));
   out = out.replace(/sk-[A-Za-z0-9_-]{12,}/g, (m) => maskSecret(m));
   out = out.replace(/Bearer\s+[A-Za-z0-9._-]{12,}/g, "Bearer ••••");
+  out = out.replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, (m) => maskSecret(m));
+  out = out.replace(/(?:refresh|maas|device)-[A-Za-z0-9_-]{8,}/g, (m) => maskSecret(m));
   return out;
 }
 
@@ -109,6 +111,9 @@ function collectSecrets(state) {
     if (!Array.isArray(accounts)) continue;
     for (const a of accounts) {
       if (a?.token) list.push(String(a.token));
+      if (a?.refreshToken) list.push(String(a.refreshToken));
+      if (a?.session?.access) list.push(String(a.session.access));
+      if (a?.access_token) list.push(String(a.access_token));
     }
   }
   return list.filter(Boolean);
@@ -119,8 +124,9 @@ export function sanitizeForPanel(data, state) {
   const clean = JSON.parse(JSON.stringify(data ?? null));
   if (clean && typeof clean === "object") {
     if (typeof clean.token === "string") {
+      // The local token is meant to be copied by the authenticated local panel.
+      // Keep it full here; only provider/account secrets are masked.
       clean.tokenMasked = maskSecret(clean.token);
-      clean.token = clean.tokenMasked;
     }
     if (Array.isArray(clean.providers)) {
       for (const p of clean.providers) {
@@ -129,10 +135,18 @@ export function sanitizeForPanel(data, state) {
           const key = real?.token || a.token || "";
           if (a && typeof a === "object") {
             delete a.token;
+            delete a.refreshToken;
+            delete a.session;
+            delete a.access_token;
+            delete a.sessionToken;
+            delete a.uid;
+            if (typeof a.email === "string" && p.id !== "qwenwork") a.email = redactString(a.email, secrets);
+            if (typeof a.name === "string" && p.id !== "qwenwork") a.name = redactString(a.name, secrets);
             if (key && key !== "[oauth]" && key !== "[session]") a.keyMasked = maskSecret(key);
             if (typeof a.lastError === "string") a.lastError = redactString(a.lastError, secrets);
             if (typeof a.errorReason === "string") a.errorReason = redactString(a.errorReason, secrets);
             if (typeof a.sessionEmail === "string") a.sessionEmail = redactString(a.sessionEmail, secrets);
+            if (typeof a.plan === "string") a.plan = redactString(a.plan, secrets);
           }
         }
       }

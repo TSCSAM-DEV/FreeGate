@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { PROVIDERS } from "./providers.js";
 
-export const VERSION = "1.0.0";
+export const VERSION = "1.0.23";
 export const RELEASE_API = "https://api.github.com/repos/TSCSAM-DEV/FreeGate/releases/latest";
 export const RELEASES_API = "https://api.github.com/repos/TSCSAM-DEV/FreeGate/releases?per_page=20";
 export const REPO_SLUG = "TSCSAM-DEV/FreeGate";
@@ -98,7 +98,7 @@ export function normalizeState(raw = {}) {
     exhaustedFailover: raw.exhaustedFailover !== false,
     allowDirect: raw.allowDirect === true,
     disabledProviders: Array.isArray(raw.disabledProviders) ? raw.disabledProviders : [],
-    language: raw.language === "fa" ? "fa" : "en",
+    language: "en",
     theme: ["dark", "light", "system"].includes(raw.theme) ? raw.theme : "system",
     minimizeToTray: raw.minimizeToTray !== false,
   };
@@ -175,10 +175,10 @@ export function loadState() {
   return s;
 }
 
-export function saveState(state) {
-  const dir = dataDir();
+export function saveState(state, dirOverride = dataDir()) {
+  const dir = dirOverride;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const file = statePath();
+  const file = join(dir, "state.json");
   try {
     if (existsSync(file)) copyFileSync(file, file + ".bak");
   } catch {}

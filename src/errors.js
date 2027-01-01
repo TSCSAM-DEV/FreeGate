@@ -83,8 +83,20 @@ export function classifyError(err, { provider = null, sessionProvider = false } 
   if (isHold && (status === 429 || status === 403)) {
     return { kind: "new_account_hold", status, unlockAt, reason: "API hold" + (unlockAt ? " until " + formatUntil(unlockAt) : ""), message: text, cooldownMs: 0 };
   }
+  const insufficientCredits = code === "balance_insufficient"
+    || /balance_insufficient|insufficient[_ ]balance|insufficient[_ ]quota|quota[_ ]exceeded/.test(lower + " " + metadataReason + " " + code);
+  if (insufficientCredits) {
+    return {
+      kind: "rate_limited",
+      status: status || 429,
+      unlockAt: 0,
+      reason: "Insufficient credits",
+      message: text,
+      cooldownMs: 60 * 60 * 1000,
+    };
+  }
   const isOAuth = sessionProvider;
-  const sessionExpired = /session ended|sign in again|signed.out|session expired|needs re-login|sign in to continue/i.test(lower)
+  const sessionExpired = /session ended|sign in again|signed.out|session expired|needs re-login|sign in to continue|invalid_refresh_token|invalid_grant|refresh token is invalid/i.test(lower + " " + code)
     || (isOAuth && status === 401);
   if (sessionExpired && !/invalid api key|invalid_api_key|invalid credential|provide a valid/i.test(lower)) {
     return { kind: "needs_relogin", status: status || 401, unlockAt: 0, reason: "Needs re-login", message: text, cooldownMs: 0 };
@@ -155,7 +167,7 @@ export function applyErrorToAccount(account, result, now = Date.now()) {
   account.errorKind = result.kind;
   account.errorReason = reasonLabel(result);
 if (result.kind === "rate_limited" || result.kind === "new_account_hold" || result.kind === "restricted") {
-    account.cooldownUntil = result.unlockAt || now + (result.cooldownMs || 60 * 60 * 1000);
+    account.cooldownUntil = result.unlockAt || now + (result.cooldownMs ?? 60 * 60 * 1000);
   } else if (result.kind === "needs_relogin") {
     account.needsRelogin = true;
     account.cooldownUntil = 0;

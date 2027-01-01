@@ -1,6 +1,6 @@
 // FreeGate standalone local proxy + web panel daemon (pure Node.js).
-// One process serves the OpenAI-compatible endpoint and the Persian RTL web
-// panel on the same fixed 127.0.0.1 address. No desktop window, no tray icon.
+// One process serves the OpenAI-compatible endpoint and the web panel on the
+// same fixed 127.0.0.1 address. No desktop window, no tray icon.
 
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
@@ -10,6 +10,7 @@ import { createFreeGate } from "./server.js";
 import { createPanelHandler } from "./panel.js";
 import { loadState, saveState, dataDir, VERSION } from "./state.js";
 import { shouldStartFromAutostart } from "./autostart.js";
+import { acquireInstanceLock } from "./instance-lock.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..");
@@ -58,6 +59,17 @@ const state = loadState();
 if (!shouldStartFromAutostart(process.argv, state)) {
   process.exit(0);
 }
+
+const instanceLock = acquireInstanceLock(dataDir());
+if (!instanceLock) {
+  logLine("FreeGate is already running; keeping the existing instance and its state.");
+  if (!process.argv.includes("--autostart-check") && !process.argv.includes("--no-browser")) {
+    const panelUrl = `http://127.0.0.1:${Number(state.port) || 5055}/?token=${encodeURIComponent(state.token)}`;
+    openDefaultBrowser(panelUrl);
+  }
+  process.exit(0);
+}
+process.once("exit", () => instanceLock.release());
 
 let core = null;
 let exiting = false;
